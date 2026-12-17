@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    image: home-butler:local
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: sqlite:////app/data/home_butler.db
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - butler-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  butler-data:

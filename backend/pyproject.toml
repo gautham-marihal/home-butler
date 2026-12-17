@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "home-butler"
+version = "0.1.0"
+description = "A private household butler: pantry tracking, weekly grocery planning and Swiggy Instamart ordering."
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "sqlalchemy>=2.0.36",
+  "alembic>=1.14",
+  "tzdata>=2024.1",  # time zones on Windows and slim images
+  "mcp>=2.3",  # official MCP client for the Swiggy Instamart server
+  "cryptography>=46",  # encrypts stored Swiggy tokens
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "httpx2>=2.18",
+  "ruff>=0.8",
+  "mypy>=1.13",
+  "pre-commit>=4.0",
+]
+
+[project.scripts]
+home-butler = "home_butler.main:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/home_butler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --cov=home_butler --cov-report=term-missing"
+
+[tool.coverage.report]
+fail_under = 85
+skip_empty = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "N", "RUF", "PL"]
+ignore = ["PLR0913"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR2004"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["home_butler"]
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
