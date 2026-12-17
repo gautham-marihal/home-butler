@@ -1,0 +1,158 @@
+# Build log
+
+How Home Butler was built, phase by phase: the decisions, the problems found along the way and how they were fixed, and what was verified. [CHANGELOG.md](CHANGELOG.md) lists *what* changed; this log records *why* and *how*.
+
+New entries go at the end, one per phase or notable piece of work.
+
+---
+
+## 2026-12-15 · Planning
+
+**Goal:** a private grocery butler that keeps the pantry, works out what to buy for the people at home, orders it after an explicit confirmation, and tracks spending.
+
+| Decision | Choice | Why |
+|---|---|---|
+| Store | Swiggy Instamart | It has an official MCP server with OAuth; Zepto has no official one. |
+| Backend | Python, FastAPI, SQLAlchemy, SQLite | Simple to run on one machine first; Docker-ready for AWS later. |
+| Frontends | Telegram bot + voice shopping web page (React + TypeScript), one backend | Telegram for daily use; the voice page turns talking into one finished list instead of scrolling. |
+| Quantity maths | Plain, tested code, not the language model | Amounts must be exact and explainable. |
+| Usage rates | Learned, never hard-coded | Learned from readings and past orders; a starting estimate is confirmed by the household once. |
+| Payment | Asked every time, from the methods Swiggy offers | No stored payment preference. |
+
+**First estimate:** setup combines three sources:
+- the household's own "a pack lasts us…" answers;
+- a profile estimate (ages, diet, home meals), confirmed once;
+- a photo check after the first week.
+
+A week of real history replaces all three.
+
+---
+
+## 2026-12-15 · Phase 1: Backend core
+
+**Built**
+- FastAPI app with SQLite and Alembic migrations, foreign keys enforced, WAL mode.
+- Households, members, items (units, pack sizes, aliases), stock readings and restocks, guests and people away. Everything can be listed, changed and deleted.
+- Pantry maths:
+  - unit conversion and daily headcount;
+  - usage rate from readings or past orders, with a fallback order: readings → orders → the household's answer → confirmed estimate;
+  - stock today, days left, and order amounts rounded to packs.
+- Weekly plan. Each line says where its rate came from (`rate_source`), and flags items needing confirmation or a first-week check.
+- Purchases, which also restock the pantry, and weekly spending by category against a budget.
+- CI/CD:
+  - **ci.yml:** lock check, lint, format, types, migrations, and tests on Python 3.12–3.14, then a Docker build and Trivy scan;
+  - **security.yml:** pip-audit, gitleaks, CodeQL;
+  - **release:** image published to GHCR;
+  - Dependabot and pre-commit hooks.
+
+**Gap review before closing the phase:** four groups were added after checking for missing pieces:
+- planning correctness: whole-house items, shelf life, household time zone, order schedule and buffer;
+- spending and budget;
+- data care: edit and delete everywhere, enforced links, JSON logs with request IDs;
+- CI/CD hardening: uv lock file, image scan, security workflow.
+
+**Problems found and fixed**
+- **Trivy flagged setuptools 70.3.0 (CVE-2025-47273)** in the image. The app never uses it. Trivy found it through pip's bundled SBOM (`bom.cdx.json`). Fix: pip and ensurepip are removed from the runtime image, because the app runs from its own environment.
+- **A module named `db/types.py` shadowed Python's standard `types` module.** Renamed to `db/columns.py`.
+
+---
+
+## 2026-12-15 · Phase 2: Swiggy Instamart connection
+
+**Built** (all from [Swiggy's Builders docs](https://mcp.swiggy.com/builders/docs/)):
+- **Login:**
+  - OAuth 2.1 with PKCE, endpoint discovery (RFC 9728 → RFC 8414) and dynamic client registration (RFC 7591);
+  - the household logs in with phone + OTP on Swiggy's own page;
+  - tokens are encrypted at rest (Fernet), refreshed before they expire, and rotated;
+  - the Swiggy user id is stored only as a hash.
+- **Tool calls:**
+  - through the official `mcp` SDK over streamable HTTP;
+  - Swiggy's result and error envelopes are read;
+  - reads and cart updates are retried with backoff, 429 waits for `Retry-After`, and a refused login is refreshed once;
+  - `checkout` is never retried.
+- **Products and cart:**
+  - search and go-to items, with pack sizes parsed from Swiggy's size text;
+  - product ↔ pantry item links;
+  - cart built from the plan's shortfall, then read back for review with a fingerprint of items, quantities, total and address.
+- **Guarded checkout:**
+  - orders only a reviewed cart, only after explicit confirmation, only with a payment method Swiggy currently offers, and only while the live cart still matches the reviewed one;
+  - the attempt is saved before it goes out, so a lost answer becomes "unknown" and is never re-sent;
+  - UPI payment is checked and confirmed within Swiggy's polling limits.
+- **Delivery tracking and order history:** Swiggy's last 15 days of orders go into spending, and linked products restock the pantry.
+- **Database:** migration `0002`. Purchase lines may have no price, because Swiggy's history gives only totals, and they keep a pack count.
+
+**Problems found and fixed during the build**
+
+| Problem | Cause | Fix |
+|---|---|---|
+| Cart ordered 8 × 500 ml for 3.5 l of milk (should be 7) | The plan's amount was already rounded to the item's own packs, then rounded again to Swiggy's pack | The cart starts from the exact shortfall and rounds once |
+| Linking a product didn't restock past orders whose names had extra spaces | An SQL `lower()` pre-filter didn't normalise spaces | Names are compared with the same normaliser used everywhere |
+| Multi-store orders lost the "some stores failed" note | The reply returned Swiggy's message instead of the stored one | The stored message, with the note, is returned |
+| Errors from the MCP client arrived wrapped in `ExceptionGroup` | The SDK runs calls inside an anyio task group | Wrapped errors are unpacked before classifying |
+| HTTP status codes (401, 429, `Retry-After`) weren't visible | The SDK hides the HTTP layer | A response hook on the HTTP client records them |
+| The autogenerated migration imported an app class | Alembic rendered the custom UTC column type | It was replaced with `sa.DateTime()` in the migration |
+
+**Verified**
+- 199 tests, 95.5% coverage; lint, types and migrations (up, check, down) clean.
+- Docker image built; Trivy, pip-audit clean.
+- Against Swiggy's real server without logging in: discovery, client registration, and the login link reaching Swiggy's OTP page with a `localhost` callback.
+
+---
+
+## 2026-12-15 · Recent-order check for unclear orders
+
+Swiggy's docs say to check `get_orders` after an unclear checkout instead of sending it again. Before this change, the household had to search the Swiggy app on its own.
+
+- `GET .../checkouts/{id}/possible-orders` lists orders made within 15 minutes of the attempt.
+- It shows how each one compares: same order id, same total, same items and pack counts. Likely matches come first.
+- It only reads and never decides.
+- Settling with the matched order id records it in spending and the pantry. If the order-history import got there first, the existing purchase is linked instead of being counted twice.
+- Also fixed: settling a UPI order whose payment check timed out now records the order id Swiggy had already given.
+
+Tests: 209.
+
+---
+
+## 2026-12-15 · Bug sweep
+
+The Swiggy code was reviewed again with fresh eyes. Each bug got a test that failed before the fix.
+
+| Bug | Cause | Fix |
+|---|---|---|
+| **A double tap on "order" sent two real orders** | Status was checked, then Swiggy was called, then the cart was marked as being ordered. Two requests could both pass the check. | The cart is claimed in one atomic `UPDATE` (reviewed → placing, and only if no other attempt is open) before any Swiggy call. If nothing reached Swiggy, it goes back to reviewed. |
+| A renewed Swiggy login could be lost | New tokens were saved only when the whole request succeeded. Swiggy's refresh tokens work once, so a later failure left a used-up token. | New tokens are committed right after renewal. |
+| Two renewals at once clashed | Both used the same one-time refresh token, and the second was refused | One renewal at a time per household; a waiting request uses the token just saved. |
+| An order placed after its pantry item was deleted returned an error | Recording the order looked the item up strictly | The order is recorded; that line is kept without an item. |
+| An unreadable checkout answer caused a server error | The answer was parsed without a guard after the order went out | It is marked "unknown", which the recent-order check handles. |
+| A connection drop while closing turned a placed order into an error | Close errors replaced the result | Close errors are logged instead. |
+| An address with no text line showed "None" | Missing text wasn't defaulted | It shows empty text. |
+
+Tests: 217, 95.8% coverage.
+
+---
+
+## 2026-12-17 · First CI run on GitHub
+
+The backend jobs (Python 3.12–3.14) and the Security workflow passed on the first push. The Docker job failed twice:
+
+| Failure | Cause | Fix |
+|---|---|---|
+| `Unable to resolve action aquasecurity/trivy-action@0.33.1` | The action's tags now start with `v` | Pinned to the commit of `v0.36.0`, not a tag, because this action's tags were once moved to malicious code |
+| Trivy: 2 HIGH in `passwd` / `login.defs` (CVE-2026-150246, shadow-utils) | Debian had released the fix, but `python:3.14-slim` didn't have it yet | The runtime image installs Debian's pending security updates, so the next fix that lands before the base image does won't break CI |
+
+---
+
+## Open items
+
+- **Live check on a real account** (needs a phone + OTP login), with read-only calls first:
+  - the token exchange;
+  - whether prices are in rupees and whether item prices are per pack (order lines stay unpriced until then);
+  - order status words and date format;
+  - whether order history uses the same item names as the cart.
+- **One small real order,** only with an explicit go-ahead.
+- **Unconfirmed:** whether the MCP client can retry on a connection that dropped mid-call, or needs to reconnect first.
+- **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because Claude processes data outside India.
+
+## Next
+
+Phase 3: the Claude agent, with pantry and shopping tools.
