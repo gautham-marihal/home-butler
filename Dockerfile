@@ -21,9 +21,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATABASE_URL=sqlite:////app/data/home_butler.db
 WORKDIR /app
 
+# Debian's security fixes reach the base image days later: install them now.
 # The app runs from /opt/venv (built by uv), so the base image's pip is not needed.
 # Removing it also drops the old setuptools code that pip carries inside it.
-RUN python -m pip uninstall --yes pip \
+RUN apt-get update \
+    && apt-get upgrade --yes --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.*/ensurepip \
     && useradd --create-home --uid 1000 butler \
     && mkdir -p /app/data && chown butler:butler /app/data
