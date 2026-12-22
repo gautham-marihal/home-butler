@@ -52,6 +52,9 @@ jobs:
           uv run alembic check
           uv run alembic downgrade base
 
+      - name: Install ffmpeg (kitchen video tests)
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ffmpeg
+
       - name: Tests
         run: uv run pytest --cov-report=xml
 

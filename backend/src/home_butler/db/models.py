@@ -2,7 +2,17 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import JSON, Enum, ForeignKey, String, Text, UniqueConstraint, false, true
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Enum,
+    ForeignKey,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from home_butler.db.base import Base
@@ -436,3 +446,64 @@ class AgentConfirmation(Base):
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     # Whether the agent has been told how it was decided (at the start of its next turn).
     reported: Mapped[bool] = mapped_column(default=False, server_default=false())
+
+
+# --------------------------------------------------
+# 6. TELEGRAM TABLES
+# --------------------------------------------------
+
+
+# A Telegram chat the bot answers in: someone's private chat or a family group.
+# It keeps the chat's current conversation with the agent.
+class TelegramChat(Base):
+    __tablename__ = "telegram_chat"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, unique=True)  # Telegram's chat id
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_conversation.id", ondelete="SET NULL")
+    )
+    is_group: Mapped[bool] = mapped_column(default=False, server_default=false())
+    linked_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+# A one-time invite link into a household (t.me/<bot>?start=<code>)
+class TelegramInvite(Base):
+    __tablename__ = "telegram_invite"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    code: Mapped[str] = mapped_column(String(64), unique=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("member.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    used_by: Mapped[int | None] = mapped_column(ForeignKey("member.id", ondelete="SET NULL"))
+
+
+class ReadingStatus(StrEnum):
+    PENDING = "pending"  # shown to the household, nothing saved
+    SAVED = "saved"
+    CANCELLED = "cancelled"
+
+
+# What was read from a photo or video, waiting for the household's Save or Cancel
+class PhotoReading(Base):
+    __tablename__ = "photo_reading"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    member_id: Mapped[int | None] = mapped_column(ForeignKey("member.id", ondelete="SET NULL"))
+    kind: Mapped[str] = mapped_column(String(10))  # shelf or bill
+    reading: Mapped[dict[str, Any]] = mapped_column(JSON)  # see inputs/photos.py
+    status: Mapped[ReadingStatus] = mapped_column(_enum(ReadingStatus))
+    outcome: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

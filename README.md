@@ -4,7 +4,7 @@ A private household butler. Tell it what you have at home — by message, photo,
 
 You use it through a **Telegram bot** and a **voice shopping web page** (talk, and get one finished list back — no scrolling). Both run on one Python backend.
 
-> Status: phases 1–3 of 7 — backend core, pantry maths, the Swiggy Instamart connection, and the agent with first-time estimates from published Indian figures. See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
+> Status: phases 1–4 of 7 — backend core, pantry maths, the Swiggy Instamart connection, the agent with first-time estimates from published Indian figures, and the Telegram bot (text, voice notes, photos, bills and kitchen videos). See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
 
 ## How it works
 
@@ -83,6 +83,37 @@ The household talks to the agent in plain words ("we have 1 litre of milk left",
 
 API: `POST /api/households/{id}/agent/messages` `{text, conversation_id?}` → `{conversation_id, reply, proposals}`; `GET .../agent/conversations/{cid}`; `POST .../agent/proposals/{pid}/confirm` and `/decline`.
 
+## Telegram bot
+
+The bot runs inside the backend whenever `TELEGRAM_BOT_TOKEN` is set. It uses long polling, so it needs no public URL.
+
+- **Who it answers**: only people in a household.
+  - The owner, whose Telegram id is in `TELEGRAM_ADMIN_IDS`, starts a household with `/newhousehold <name>`.
+  - Everyone else joins with a one-time link from `/invite`, which expires after 2 days.
+  - Strangers get only their own Telegram id back, and the model is never called for them.
+- **Family group**: add the bot to the group and send `/link`.
+  - In a group, it answers only when mentioned or replied to, and only to members of the linked household.
+  - For @mentions to reach it, turn off the bot's privacy mode in @BotFather (`/setprivacy` → Disable). Replies to the bot work either way.
+- **Text**: goes to the agent. Each chat keeps its own conversation; `/new` starts a fresh one.
+- **Orders**: a proposed order comes with **Confirm order** and **Decline** buttons.
+  - Only a tap places the order, through the same guarded checkout as the API.
+  - UPI orders get the payment link and an "I've paid - check" button.
+- **Voice notes**: turned into text with OpenAI's transcription API (`TRANSCRIBE_MODEL`). The bot shows what it heard ("Heard: …"), then answers it like text.
+  - With ElevenLabs set up (`ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`), the answer to a voice note also comes back as a voice note. Typed messages get text only.
+  - Answers over 1,000 characters, and the order buttons, stay text only.
+- **Photos and bills**: the agent's model reads them into a fixed JSON shape, and the bot shows the result with **Save** and **Cancel**.
+  - Nothing is saved before Save.
+  - A shelf photo becomes stock readings for the items in the pantry list.
+  - A bill becomes a purchase in spending, and restocks the items it matches.
+  - Anything that can't be matched is listed, not guessed.
+- **Kitchen videos** (up to 20 MB): ffmpeg takes up to 8 frames spread over the video and drops near-duplicates. The frames are then read like one photo.
+  - The Docker image includes ffmpeg. To run locally, install ffmpeg.
+
+Setup:
+1. Create a bot with @BotFather and put its token in `.env`.
+2. Send `/start` to the bot to see your Telegram id, and add it to `TELEGRAM_ADMIN_IDS`.
+3. Restart, then send `/newhousehold <name>`.
+
 ## Project layout
 
 ```
@@ -90,9 +121,11 @@ backend/
   src/home_butler/
     agent/        the agent: model interface + OpenAI adapter, tools, order proposals, turn loop
     api/          FastAPI app, routes, request/response schemas
+    bot/          Telegram bot: who may use it, chats and invites, messages and buttons
     core/         settings, errors, clock and time zones, money, logging
     db/           SQLAlchemy models and sessions (SQLite: foreign keys on, WAL)
     households/   households, members, guests and people away
+    inputs/       voice notes to text, photos and video frames read into lists, Save/Cancel
     pantry/       units, headcount, usage, planner (pure maths); items, estimates, plan
     spending/     purchases and weekly spending
     swiggy/       login, MCP tools and retries, products, cart, guarded checkout, order history
@@ -150,7 +183,7 @@ The image runs as a non-root user, applies migrations on start, has a health che
 1. ✅ Backend core: database, pantry maths, household setup API
 2. ✅ Swiggy Instamart: login, search, cart, guarded checkout, payment, tracking, order history
 3. ✅ Agent with pantry and shopping tools; first-time estimates from published Indian figures
-4. Telegram bot: text, photo, bill, voice note, video
+4. ✅ Telegram bot: text, voice notes, photos, bills, kitchen videos; invites and family groups
 5. Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
 6. Scheduler: weekly list, low-stock alerts, spend summary
 7. Deployment on AWS

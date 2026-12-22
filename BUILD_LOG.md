@@ -194,6 +194,68 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
 
 ---
 
+## 2026-12-22 · Phase 4: the Telegram bot
+
+**Decisions (from the household):**
+
+| Decision | Why |
+|---|---|
+| Joining both ways: invite links in private chats, and the bot inside a family group | Each person can talk privately, and the family can talk together |
+| Voice notes with OpenAI's transcription API; the model is set in `.env` | Handles Hindi-English mixes well; no model name in the code |
+| All inputs in order: text, then voice, photos, videos, each tested before the next | Each part stands on the one before |
+| Long polling, started with the backend | Runs on a home PC with no public URL |
+
+**Built:**
+- `bot/members.py`:
+  - who may use the bot: members only;
+  - starting a household (owner ids only);
+  - one-time invites, claimed by a single UPDATE so a link works once and expires after 2 days;
+  - linking a group, and the chat → household → conversation link.
+- `bot/chat.py`:
+  - commands, text to the agent, and voice notes;
+  - photos and videos, and the buttons.
+  - It contains no Telegram code, so it is tested with plain dicts.
+- `bot/telegram_app.py`:
+  - turns Telegram updates into those dicts and sends the replies;
+  - in groups, answers only mentions and replies to the bot;
+  - starts and stops with the app (`create_app(with_bot=True)` in `main.py`). Tests leave the bot off.
+- `inputs/voice.py`: transcription, with errors mapped like the agent's (key, model, busy, down).
+- `inputs/photos.py`: the photo is read with a strict JSON schema (`store: false`), and the result is checked in code. Bad values become empty; bad lines are dropped.
+- `inputs/readings.py`: Save or Cancel. Save claims the reading with a single UPDATE in the same transaction as the writes, so a double tap saves once and a failed save stays pending.
+  - Shelf photos: stock readings for matched items only.
+  - Bills: one purchase, restocking matched items. When no total is printed, the total is the sum of the line prices; a date in the future becomes today.
+- `inputs/video.py`: ffmpeg samples frames spread over the video, drops near-duplicates (`mpdecimate`), caps them at 8 and scales them to 1024 px wide.
+- Migration `0004`: `telegram_chat`, `telegram_invite`, `photo_reading`.
+
+**Spoken replies (added the same day, the household's choice):**
+- ElevenLabs text-to-speech: a voice note in gets a voice note and the text out; typed messages get text only.
+- The REST API is called with `httpx2`. Facts were read from ElevenLabs' API reference:
+  - `POST /v1/text-to-speech/{voice_id}`, header `xi-api-key`;
+  - `output_format` is a query parameter, default MP3;
+  - `model_id` is optional, and ElevenLabs uses its own default when it's left out.
+- Telegram plays MP3 as a voice note (per the `sendVoice` docs), so no conversion is needed.
+- Voice id and model come from `.env`. Answers over 1,000 characters stay text only, to limit cost. If ElevenLabs fails, the text is still sent.
+
+**Bug found in the first live run:** the HTTP library behind the bot logged each request URL, and Telegram puts the bot token in that URL.
+- Fix: a log filter hides `bot<id>:<token>`, and the `httpx`/`httpx2`/`httpcore` loggers now log only warnings.
+- A test now covers this.
+- The exposed token was revoked and replaced.
+
+**Safety:**
+- Strangers never reach the model or the transcription.
+- Invite links can't be posted in groups.
+- Only the household can tap order or Save buttons.
+- Photos never go into the agent's conversation: they are read once and not stored.
+
+**Verified:**
+- ruff and format pass; 334 tests pass, 54 of them new.
+- Migrations upgrade, check and downgrade cleanly.
+- Not run here, because ffmpeg isn't installed on this PC and Docker wasn't running:
+  - the 2 tests that run the real ffmpeg (they skip without it, and CI now installs ffmpeg);
+  - the image build with ffmpeg.
+
+---
+
 ## Open items
 
 - **Live check on a real account** (needs a phone + OTP login), with read-only calls first:
@@ -205,8 +267,13 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
 - **Unconfirmed:** whether the MCP client can retry on a connection that dropped mid-call, or needs to reconnect first.
 - **Later, if found:** NSSO table A10S (pulses, milk, oil per person) and ICMR-NIN amounts by age group, to refine the estimates.
 - **Live check of the agent** (needs `OPENAI_API_KEY` and `AGENT_MODEL` in `.env`): that the chosen model accepts strict tools, `store: false` and encrypted reasoning, and a real conversation end to end.
+- **Live check of the bot**:
+  - a real bot token;
+  - voice notes with the chosen `TRANSCRIBE_MODEL`;
+  - whether `AGENT_MODEL` reads photos;
+  - a group with privacy mode off.
 - **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because the agent's model provider (OpenAI for now) processes household data outside India.
 
 ## Next
 
-Phase 4: the Telegram bot, with text first, then photos, bills, voice notes and short kitchen videos.
+Phase 5: the voice shopping page and dashboard (React + TypeScript), and the Telegram Mini App.

@@ -1,0 +1,523 @@
+from datetime import timedelta
+
+import pytest
+
+from home_butler.agent.model import AgentNotReadyError
+from home_butler.api.deps import get_swiggy
+from home_butler.bot import chat, members
+from home_butler.core.errors import NotReadyError
+from home_butler.db.models import Member, TelegramInvite
+from home_butler.inputs.speech import SPEAK_LIMIT
+from home_butler.pantry import items
+from tests.agent_fakes import FakeModel, say
+from tests.api.test_agent_api import order_script
+from tests.api.test_swiggy_api import ready_home
+from tests.conftest import NOW
+from tests.swiggy_fakes import fake_swiggy
+
+# The bot's logic (bot/chat.py and bot/members.py) without Telegram itself.
+# Telegram user ids, chat ids, names and the bot's username are test inputs.
+# The model is the scripted FakeModel and Swiggy the fakes in tests/swiggy_fakes.py.
+
+ADMIN = 1001  # test Telegram user id of the bot's owner
+SISTER = 1002
+STRANGER = 1003
+GROUP = -5001  # test group chat id
+BOT = "test_butler_bot"
+
+pytestmark = pytest.mark.anyio
+
+
+# --------------------------------------------------
+# 1. HELPERS
+# --------------------------------------------------
+
+
+def make_deps(script=(), gateway=None, heard="", seen=None):
+    # heard: what the fake transcriber "hears" in any voice note (test input)
+    # seen: what the fake photo reader "reads" in any photo (test input)
+    model = FakeModel(script)
+    deps = {
+        "get_model": lambda: model,
+        "get_transcriber": lambda: fake_transcriber(heard, deps),
+        "get_speaker": lambda: fake_speaker(deps),
+        "spoken": [],
+        "get_photo_reader": lambda: fake_reader(seen, deps),
+        "get_frames": fake_frames,
+        "transcribed": [],
+        "photos": [],
+        "gateway": gateway,
+        "locks": {},
+        "admins": {ADMIN},
+        "bot_username": BOT,
+    }
+    return deps, model
+
+
+def fake_transcriber(heard, deps):
+    async def transcribe(audio, filename):
+        deps["transcribed"].append((audio, filename))
+        return heard
+
+    return transcribe
+
+
+def fake_speaker(deps):
+    async def speak(text):
+        deps["spoken"].append(text)
+        return b"test mp3"
+
+    return speak
+
+
+def fake_reader(seen, deps):
+    async def read(images, item_names, hint=""):
+        deps["photos"].append((images, item_names, hint))
+        return seen
+
+    return read
+
+
+async def fake_frames(video, duration_s):
+    # Two test frames from any video
+    return [b"test frame 1", b"test frame 2"]
+
+
+SHELF = {
+    "kind": "shelf",
+    "store": None,
+    "bought_on": None,
+    "total_paise": None,
+    "lines": [{"name": "Milk", "amount": 1.5, "unit": "l", "price_paise": None}],
+}
+
+
+def private(user_id, text="", name="Test person"):
+    return {
+        "chat_id": user_id,  # a private chat's id is the person's id
+        "is_group": False,
+        "user_id": user_id,
+        "user_name": name,
+        "text": text,
+    }
+
+
+def in_group(user_id, text=""):
+    return {
+        "chat_id": GROUP,
+        "is_group": True,
+        "user_id": user_id,
+        "user_name": "Test person",
+        "text": text,
+    }
+
+
+async def command(session, deps, msg, line):
+    name, *args = line.lstrip("/").split()
+    replies = await chat.on_command(session, deps, msg, name, args, NOW)
+    session.commit()
+    return replies
+
+
+def texts(replies):
+    return [r["text"] for r in replies]
+
+
+async def start_home(session, deps):
+    await command(session, deps, private(ADMIN, name="Test owner"), "/newhousehold Test home")
+    return members.member_for_user(session, ADMIN)
+
+
+async def invite_code(session, deps, user_id=ADMIN):
+    (answer,) = await command(session, deps, private(user_id), "/invite")
+    return answer["text"].split("?start=")[1]
+
+
+# --------------------------------------------------
+# 2. WHO GETS IN
+# --------------------------------------------------
+
+
+async def test_strangers_get_nothing(session):
+    deps, model = make_deps()
+    (answer,) = await command(session, deps, private(STRANGER), "/start")
+    assert "private home assistant" in answer["text"]
+    assert str(STRANGER) in answer["text"]  # so the owner can add them if they want
+    assert await chat.on_text(session, deps, private(STRANGER, "Hi"), NOW) == texts_to(
+        answer["text"]
+    )
+    assert await chat.on_text(session, deps, in_group(STRANGER, "Hi"), NOW) == []
+    assert await command(session, deps, in_group(STRANGER), "/invite") == []
+    assert model.histories == []  # the model was never called
+
+
+def texts_to(text):
+    return [{"text": text, "buttons": None}]
+
+
+async def test_owner_starts_the_household(session):
+    deps, _ = make_deps()
+    (hello,) = await command(session, deps, private(ADMIN), "/start")
+    assert "/newhousehold" in hello["text"]
+
+    owner = await start_home(session, deps)
+    assert (owner.name, owner.household.name) == ("Test owner", "Test home")
+    (again,) = await command(session, deps, private(ADMIN), "/newhousehold Second home")
+    assert again["text"] == "You are already in a household"
+
+    # Only the owner may start one
+    (refused,) = await command(session, deps, private(STRANGER), "/newhousehold Test home 2")
+    assert "Only the bot's owner" in refused["text"]
+    assert members.member_for_user(session, STRANGER) is None
+
+
+async def test_invite_link_works_once(session):
+    deps, _ = make_deps()
+    owner = await start_home(session, deps)
+    code = await invite_code(session, deps)
+    assert len(code) >= 16
+
+    (welcome,) = await command(session, deps, private(SISTER, name="Test sister"), f"/start {code}")
+    assert welcome["text"].startswith("Welcome, Test sister!")
+    sister = members.member_for_user(session, SISTER)
+    assert sister.household_id == owner.household_id
+    invite = session.query(TelegramInvite).one()
+    assert (invite.used_at, invite.used_by) == (NOW, sister.id)
+
+    # The same link again: refused
+    (used,) = await command(session, deps, private(STRANGER), f"/start {code}")
+    assert "used up or expired" in used["text"]
+    assert members.member_for_user(session, STRANGER) is None
+
+
+async def test_old_or_wrong_invites_are_refused(session):
+    deps, _ = make_deps()
+    owner = await start_home(session, deps)
+    old = members.make_invite(session, owner, NOW - timedelta(days=members.INVITE_DAYS))
+    session.commit()
+    (expired,) = await command(session, deps, private(SISTER), f"/start {old.code}")
+    assert "used up or expired" in expired["text"]
+    (wrong,) = await command(session, deps, private(SISTER), "/start not-a-code")
+    assert "used up or expired" in wrong["text"]
+
+    # Someone already in a household cannot join another
+    code = await invite_code(session, deps)
+    (member,) = await command(session, deps, private(ADMIN), f"/start {code}")
+    assert member["text"] == "You are already in a household"
+
+
+# --------------------------------------------------
+# 3. TALKING TO THE AGENT
+# --------------------------------------------------
+
+
+async def test_private_chat_keeps_its_conversation(session):
+    deps, model = make_deps([say("Hello."), say("Still here."), say("New chat.")])
+    await start_home(session, deps)
+
+    assert texts(await chat.on_text(session, deps, private(ADMIN, "Hi"), NOW)) == ["Hello."]
+    replies = await chat.on_text(session, deps, private(ADMIN, "Are you there?"), NOW)
+    assert texts(replies) == ["Still here."]
+    assert model.histories[-1] == [
+        {"role": "user", "content": "Hi"},
+        {"type": "message", "text": "Hello."},
+        {"role": "user", "content": "Are you there?"},
+    ]
+
+    # /new starts a fresh conversation
+    await command(session, deps, private(ADMIN), "/new")
+    await chat.on_text(session, deps, private(ADMIN, "Hi again"), NOW)
+    assert model.histories[-1] == [{"role": "user", "content": "Hi again"}]
+
+
+async def test_family_group_after_link(session):
+    deps, model = make_deps([say("Hello family.")])
+    await start_home(session, deps)
+
+    # Not linked yet: the bot stays quiet
+    assert await chat.on_text(session, deps, in_group(ADMIN, "Hi"), NOW) == []
+    (linked,) = await command(session, deps, in_group(ADMIN), "/link")
+    assert linked["text"].startswith("This group is linked")
+    (invite,) = await command(session, deps, in_group(ADMIN), "/invite")
+    assert invite["text"] == "Send /invite to me in a private chat."  # no links in groups
+
+    assert texts(await chat.on_text(session, deps, in_group(ADMIN, "Hi"), NOW)) == ["Hello family."]
+    # Someone in the group who is not in the household is ignored
+    assert await chat.on_text(session, deps, in_group(STRANGER, "Order 10 kg sugar"), NOW) == []
+    assert len(model.histories) == 1
+
+
+async def test_group_of_another_household_is_refused(session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+    await command(session, deps, in_group(ADMIN), "/link")
+
+    other = members.start_household(session, SISTER, "Test sister", "Other test home")
+    session.commit()
+    (refused,) = await command(session, deps, in_group(SISTER), "/link")
+    assert refused["text"] == "This group is linked to another household"
+    assert other.household_id != members.member_for_user(session, ADMIN).household_id
+
+
+async def test_agent_not_set_up_is_explained(session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+
+    def not_ready():
+        raise AgentNotReadyError("Set AGENT_MODEL in .env to the OpenAI model to use")
+
+    deps["get_model"] = not_ready
+    (answer,) = await chat.on_text(session, deps, private(ADMIN, "Hi"), NOW)
+    assert answer["text"] == (
+        "The assistant is not set up yet: Set AGENT_MODEL in .env to the OpenAI model to use"
+    )
+
+
+async def test_voice_note_goes_to_the_agent(session):
+    deps, model = make_deps([say("Added milk.")], heard="We are out of milk")
+    await start_home(session, deps)
+    replies = await chat.on_voice(session, deps, private(ADMIN), b"test audio", "voice.ogg", NOW)
+    assert texts(replies) == ['Heard: "We are out of milk"', "Added milk."]
+    assert deps["transcribed"] == [(b"test audio", "voice.ogg")]
+    assert model.histories[0] == [{"role": "user", "content": "We are out of milk"}]
+
+
+async def test_voice_note_is_answered_with_voice(session):
+    deps, _ = make_deps([say("Added milk.")], heard="We are out of milk")
+    await start_home(session, deps)
+    heard, answer = await chat.on_voice(session, deps, private(ADMIN), b"x", "voice.ogg", NOW)
+    assert "voice" not in heard
+    assert answer["voice"] == b"test mp3"
+    assert deps["spoken"] == ["Added milk."]
+
+    # Typed messages get text only
+    deps["get_model"]().script.append(say("Ok."))
+    (typed,) = await chat.on_text(session, deps, private(ADMIN, "Thanks"), NOW)
+    assert "voice" not in typed
+    assert deps["spoken"] == ["Added milk."]
+
+
+async def test_no_voice_when_too_long_or_not_set_up(session):
+    long_answer = "x" * (SPEAK_LIMIT + 1)
+    deps, _ = make_deps([say(long_answer), say("Short.")], heard="Hi")
+    await start_home(session, deps)
+    replies = await chat.on_voice(session, deps, private(ADMIN), b"x", "voice.ogg", NOW)
+    assert all("voice" not in r for r in replies)
+    assert deps["spoken"] == []
+
+    def not_ready():
+        raise AgentNotReadyError("Set ELEVENLABS_API_KEY in .env for spoken replies")
+
+    deps["get_speaker"] = not_ready
+    replies = await chat.on_voice(session, deps, private(ADMIN), b"x", "voice.ogg", NOW)
+    assert [r["text"] for r in replies] == ['Heard: "Hi"', "Short."]
+    assert all("voice" not in r for r in replies)
+
+
+async def test_voice_from_strangers_is_not_transcribed(session):
+    deps, _ = make_deps(heard="Order 10 kg sugar")
+    await start_home(session, deps)
+    (answer,) = await chat.on_voice(session, deps, private(STRANGER), b"x", "voice.ogg", NOW)
+    assert "private home assistant" in answer["text"]
+    assert await chat.on_voice(session, deps, in_group(STRANGER), b"x", "voice.ogg", NOW) == []
+    assert deps["transcribed"] == []
+
+
+async def test_voice_problems_are_explained(session):
+    deps, model = make_deps(heard="")
+    await start_home(session, deps)
+    (empty,) = await chat.on_voice(session, deps, private(ADMIN), b"x", "voice.ogg", NOW)
+    assert empty["text"] == "I could not hear any words in that voice note."
+
+    def not_ready():
+        raise AgentNotReadyError("Set TRANSCRIBE_MODEL in .env to understand voice notes")
+
+    deps["get_transcriber"] = not_ready
+    (answer,) = await chat.on_voice(session, deps, private(ADMIN), b"x", "voice.ogg", NOW)
+    assert answer["text"] == (
+        "Voice notes are not set up yet: Set TRANSCRIBE_MODEL in .env to understand voice notes"
+    )
+    assert model.histories == []
+
+
+async def test_photo_waits_for_save(session):
+    deps, model = make_deps(seen=SHELF)
+    owner = await start_home(session, deps)
+    milk = items.add_item(session, owner.household_id, "Milk", "ml")
+    session.commit()
+
+    msg = private(ADMIN, "fridge after dinner")
+    (shown,) = await chat.on_photo(session, deps, msg, [(b"test image", "image/jpeg")], NOW)
+    assert shown["text"].startswith("From the photo, what you have now:\n- Milk: 1.5 l")
+    (save, cancel) = shown["buttons"]
+    assert save[0] == "Save" and save[1].startswith("photo:save:")
+    assert cancel[0] == "Cancel" and cancel[1].startswith("photo:cancel:")
+    assert deps["photos"] == [([(b"test image", "image/jpeg")], ["Milk"], "fridge after dinner")]
+    assert items.list_stock_events(session, milk.id) == []
+    assert model.histories == []  # photos do not go to the agent
+
+    # Someone outside the household cannot save it
+    refused = await chat.on_button(session, deps, private(STRANGER), save[1], NOW)
+    assert refused["answer"] == "Only the people in this household can do that"
+
+    tapped = await chat.on_button(session, deps, private(ADMIN), save[1], NOW)
+    assert tapped["answer"] == "Saved"
+    assert tapped["reply"]["text"].endswith("Saved:\n- Milk: 1.5 l")
+    assert tapped["reply"]["buttons"] is None
+    assert [e.amount for e in items.list_stock_events(session, milk.id)] == [1500]
+
+    again = await chat.on_button(session, deps, private(ADMIN), cancel[1], NOW)
+    assert again["answer"] == "This photo reading is already saved"
+
+
+async def test_cancelled_photo_saves_nothing(session):
+    deps, _ = make_deps(seen=SHELF)
+    owner = await start_home(session, deps)
+    milk = items.add_item(session, owner.household_id, "Milk", "ml")
+    session.commit()
+    (shown,) = await chat.on_photo(session, deps, private(ADMIN), [(b"x", "image/jpeg")], NOW)
+    cancel = shown["buttons"][1][1]
+    tapped = await chat.on_button(session, deps, private(ADMIN), cancel, NOW)
+    assert tapped["reply"]["text"].endswith("Cancelled. Nothing saved.")
+    assert items.list_stock_events(session, milk.id) == []
+
+
+async def test_photo_from_stranger_or_unclear(session):
+    deps, _ = make_deps(seen={**SHELF, "kind": "unclear", "lines": []})
+    await start_home(session, deps)
+    (answer,) = await chat.on_photo(session, deps, private(STRANGER), [(b"x", "image/jpeg")], NOW)
+    assert "private home assistant" in answer["text"]
+    assert deps["photos"] == []  # not sent to the model
+
+    (unclear,) = await chat.on_photo(session, deps, private(ADMIN), [(b"x", "image/jpeg")], NOW)
+    assert unclear["text"].startswith("I could not see groceries or a bill")
+
+
+async def test_video_frames_are_read_like_a_photo(session):
+    deps, _ = make_deps(seen=SHELF)
+    owner = await start_home(session, deps)
+    items.add_item(session, owner.household_id, "Milk", "ml")
+    session.commit()
+
+    msg = private(ADMIN, "kitchen")
+    (shown,) = await chat.on_video(session, deps, msg, b"test video", 12, NOW)
+    assert shown["buttons"][0][0] == "Save"
+    ((images, names, hint),) = deps["photos"]
+    assert images == [(b"test frame 1", "image/jpeg"), (b"test frame 2", "image/jpeg")]
+    assert names == ["Milk"]
+    assert hint == "These 2 pictures are frames from one video: count each thing once. kitchen"
+
+
+async def test_video_problems_are_explained(session):
+    deps, _ = make_deps(seen=SHELF)
+    await start_home(session, deps)
+
+    async def no_ffmpeg(video, duration_s):
+        raise NotReadyError("Install ffmpeg on the server to read kitchen videos")
+
+    deps["get_frames"] = no_ffmpeg
+    (answer,) = await chat.on_video(session, deps, private(ADMIN), b"x", 5, NOW)
+    assert answer["text"] == (
+        "Videos are not set up yet: Install ffmpeg on the server to read kitchen videos"
+    )
+    (stranger,) = await chat.on_video(session, deps, private(STRANGER), b"x", 5, NOW)
+    assert "private home assistant" in stranger["text"]
+    assert deps["photos"] == []
+
+
+def test_long_replies_are_split():
+    text = ("a" * 3000) + "\n" + ("b" * 3000)
+    assert chat.split_text(text) == ["a" * 3000, "b" * 3000]
+    assert chat.split_text("x" * 9000) == ["x" * 4000, "x" * 4000, "x" * 1000]
+    assert chat.split_text("") == []
+
+
+# --------------------------------------------------
+# 4. CONFIRM AND DECLINE BUTTONS
+# --------------------------------------------------
+
+
+@pytest.fixture
+def swiggy(client):
+    return fake_swiggy()
+
+
+def telegram_home(client, swiggy, session):
+    # A household with Swiggy ready (built through the API), its first member on Telegram
+    hid, _ = ready_home(client, swiggy)
+    member = session.query(Member).filter_by(household_id=hid).order_by(Member.id).first()
+    member.telegram_user_id = ADMIN
+    session.commit()
+    return hid
+
+
+@pytest.fixture
+def api_swiggy(client, swiggy):
+    client.app.dependency_overrides[get_swiggy] = lambda: swiggy["gateway"]
+    return swiggy
+
+
+async def order_proposed(client, api_swiggy, session):
+    telegram_home(client, api_swiggy, session)
+    deps, _ = make_deps(order_script(), gateway=api_swiggy["gateway"])
+    replies = await chat.on_text(session, deps, private(ADMIN, "Order the milk"), NOW)
+    return deps, replies
+
+
+async def test_order_waits_for_the_confirm_button(client, api_swiggy, session):
+    deps, replies = await order_proposed(client, api_swiggy, session)
+    said, proposal = replies
+    assert said == {"text": "Please confirm the order.", "buttons": None}
+    assert proposal["text"].startswith("Order to confirm:\n")
+    assert "Pay with: Cash on delivery" in proposal["text"]
+    (confirm, decline) = proposal["buttons"]
+    assert confirm[0] == "Confirm order" and confirm[1].startswith("order:confirm:")
+    assert decline[0] == "Decline" and decline[1].startswith("order:decline:")
+    assert "checkout" not in api_swiggy["im"].names()
+
+    # A stranger's tap does nothing
+    refused = await chat.on_button(session, deps, private(STRANGER), confirm[1], NOW)
+    assert refused == {"answer": "Only the people in this household can do that", "reply": None}
+    assert "checkout" not in api_swiggy["im"].names()
+
+    tapped = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert tapped["answer"] == "Sent to Swiggy"
+    assert "Order placed." in tapped["reply"]["text"]
+    assert "Instamart order placed successfully" in tapped["reply"]["text"]
+    assert tapped["reply"]["buttons"] is None
+
+    # A second tap (or someone else's) cannot order twice
+    again = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert again["answer"] == "This order proposal is already confirmed"
+    assert api_swiggy["im"].names().count("checkout") == 1
+
+
+async def test_decline_button_orders_nothing(client, api_swiggy, session):
+    deps, replies = await order_proposed(client, api_swiggy, session)
+    decline = replies[1]["buttons"][1][1]
+    tapped = await chat.on_button(session, deps, private(ADMIN), decline, NOW)
+    assert tapped["answer"] == "Declined"
+    assert tapped["reply"]["text"].endswith("Declined. Nothing was ordered.")
+
+    confirm = replies[1]["buttons"][0][1]
+    late = await chat.on_button(session, deps, private(ADMIN), confirm, NOW)
+    assert late["answer"] == "This order proposal is already declined"
+    assert "checkout" not in api_swiggy["im"].names()
+
+
+async def test_buttons_are_sent_once(client, api_swiggy, session):
+    deps, replies = await order_proposed(client, api_swiggy, session)
+    assert len(replies) == 2
+    deps["get_model"]().script.append(say("Anything else?"))
+    later = await chat.on_text(session, deps, private(ADMIN, "Thanks"), NOW)
+    assert texts(later) == ["Anything else?"]  # the waiting order is not sent again
+
+
+async def test_unknown_buttons_are_ignored(session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+    for data in ("", "order:confirm", "order:confirm:x", "order:delete:1", "other:x:1"):
+        answer = await chat.on_button(session, deps, private(ADMIN), data, NOW)
+        assert answer["reply"] is None
+    missing = await chat.on_button(session, deps, private(ADMIN), "order:confirm:999", NOW)
+    assert missing["answer"] == "Order proposal 999 not found"

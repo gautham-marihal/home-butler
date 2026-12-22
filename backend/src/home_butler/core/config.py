@@ -24,8 +24,28 @@ class Settings(BaseSettings):
     # The agent (OpenAI). The model is the household's choice, so there is no default.
     openai_api_key: SecretStr | None = None
     agent_model: str | None = None
+    transcribe_model: str | None = None  # OpenAI model for voice notes; no default either
+
+    # Spoken replies (ElevenLabs text-to-speech). The voice is the household's choice.
+    elevenlabs_api_key: SecretStr | None = None
+    elevenlabs_voice_id: str | None = None
+    elevenlabs_model: str | None = None  # empty: ElevenLabs uses its own default model
+
+    # Telegram. Only the people in TELEGRAM_ADMIN_IDS (comma separated Telegram user ids)
+    # can start a household from the bot; everyone else joins with an invite link.
+    telegram_bot_token: SecretStr | None = None
+    telegram_admin_ids: str = ""
 
 
 @lru_cache
 def get_settings():
     return Settings()
+
+
+def admin_ids(settings):
+    # "123, 456" -> {123, 456}
+    ids = set()
+    for part in settings.telegram_admin_ids.split(","):
+        if part.strip():
+            ids.add(int(part.strip()))
+    return ids

@@ -2,9 +2,9 @@ import uvicorn
 
 from home_butler.api.app import create_app
 
-# The web app, and `home-butler` (pyproject scripts) to run it on this machine
+# The web app with the Telegram bot, and `home-butler` (pyproject scripts) to run it here
 
-app = create_app()
+app = create_app(with_bot=True)
 
 
 def run():

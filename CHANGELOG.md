@@ -23,7 +23,22 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 - First-time estimates from published figures (`pantry/profile.py`): ICMR-NIN *My Plate for the Day* amounts per person, cereals split by the household's staple (NSSO HCES 2022-23 urban rice:wheat when both), lowered for meals out. The agent picks each item's food group (`estimate_from_profile`) and confirms them only after the household says yes (`confirm_profile_estimates`).
 
+- Telegram bot (`bot/`), running with the backend by long polling when `TELEGRAM_BOT_TOKEN` is set:
+  - the owner (`TELEGRAM_ADMIN_IDS`) starts a household, and others join with one-time invite links;
+  - family groups are linked with `/link`;
+  - text goes to the agent, with one conversation per chat;
+  - proposed orders get Confirm/Decline buttons, and UPI orders a payment check button.
+- Voice notes are turned into text with OpenAI's transcription API (`TRANSCRIBE_MODEL`, no default model).
+- Spoken replies with ElevenLabs text-to-speech: a voice note is answered with a voice note as well as text (`ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, optional `ELEVENLABS_MODEL`). It calls the REST API with `httpx2`, so there's no new package.
+- Logs hide Telegram bot tokens, and HTTP libraries log only warnings (they printed request URLs, which contain the token).
+- Photos of the fridge, shelves and bills, and short kitchen videos (frames taken with ffmpeg), are read into a list and saved only after Save (`inputs/`):
+  - shelf photos become stock readings;
+  - bills become purchases that restock the items they match.
+- Migration `0004`: Telegram chats, invites and photo readings.
+
 ### Changed
+- New dependency: `python-telegram-bot`, which brings in `httpx`, `httpcore` and `certifi`.
+- The Docker image now installs ffmpeg, and CI installs it for the video tests.
 - Code rewritten in a simpler style (plain functions and dicts, numbered sections, few type hints); behaviour, API and database unchanged.
 - Checks relaxed to match: lint rules E, W, F, I, B; no strict type check (`mypy` removed); no coverage floor.
 - New dependency: `openai` (with `jiter`, `sniffio`).

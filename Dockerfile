@@ -22,10 +22,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Debian's security fixes reach the base image days later: install them now.
+# ffmpeg takes still frames out of kitchen videos sent to the Telegram bot.
 # The app runs from /opt/venv (built by uv), so the base image's pip is not needed.
 # Removing it also drops the old setuptools code that pip carries inside it.
 RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \
+    && apt-get install --yes --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip uninstall --yes pip \
     && rm -rf /usr/local/lib/python3.*/ensurepip \
