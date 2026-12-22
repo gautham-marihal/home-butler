@@ -9,13 +9,23 @@ from home_butler.db.base import Base
 from home_butler.db.columns import UTCDateTime
 from home_butler.pantry.units import BaseUnit
 
+# --------------------------------------------------
+# 1. HELPERS
+# --------------------------------------------------
 
-def _now() -> datetime:
+
+def _now():
     return datetime.now(UTC)
 
 
-def _enum[E: StrEnum](enum: type[E], length: int = 12) -> Enum:
+def _enum(enum, length=12):
+    # Enums are stored as plain text columns, not database enum types
     return Enum(enum, native_enum=False, length=length)
+
+
+# --------------------------------------------------
+# 2. HOUSEHOLD AND PANTRY CHOICES
+# --------------------------------------------------
 
 
 class StockEventKind(StrEnum):
@@ -52,6 +62,11 @@ class PurchaseSource(StrEnum):
     SWIGGY = "swiggy"
     BILL = "bill"  # a shop bill read from a photo
     MANUAL = "manual"
+
+
+# --------------------------------------------------
+# 3. HOUSEHOLD AND PANTRY TABLES
+# --------------------------------------------------
 
 
 class Household(Base):
@@ -133,9 +148,8 @@ class Item(Base):
     )
 
 
+# Other names for an item ("wheat flour" for "Atta"), unique within a household
 class ItemAlias(Base):
-    """Other names for an item ("wheat flour" for "Atta"), unique within a household."""
-
     __tablename__ = "item_alias"
     __table_args__ = (UniqueConstraint("household_id", "alias_key"),)
 
@@ -183,9 +197,8 @@ class HeadcountChangeRow(Base):
     household: Mapped[Household] = relationship(back_populates="headcount_changes")
 
 
+# One order or bill. Money is kept in paise so totals are exact.
 class Purchase(Base):
-    """One order or bill. Money is kept in paise so totals are exact."""
-
     __tablename__ = "purchase"
     __table_args__ = (UniqueConstraint("household_id", "source", "external_id"),)
 
@@ -231,14 +244,16 @@ class PurchaseLine(Base):
     stock_events: Mapped[list[StockEvent]] = relationship(cascade="all, delete-orphan")
 
 
-# --- Swiggy Instamart -----------------------------------------------------------------------
-# Only what the butler needs is kept: ids, items, amounts and totals. No phone numbers or
-# address text (Swiggy's data rules); tokens and PKCE verifiers are stored encrypted.
+# --------------------------------------------------
+# 4. SWIGGY INSTAMART TABLES
+# --------------------------------------------------
+
+# Only ids, items, amounts and totals are kept. No phone numbers or address text
+# (Swiggy's data rules). Tokens and PKCE verifiers are stored encrypted.
 
 
+# The client id Swiggy gave us through Dynamic Client Registration, one per redirect URI
 class SwiggyOAuthClient(Base):
-    """The client id Swiggy issued through Dynamic Client Registration, one per redirect URI."""
-
     __tablename__ = "swiggy_oauth_client"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -247,9 +262,8 @@ class SwiggyOAuthClient(Base):
     registered_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
+# A login started in the browser (phone + OTP on Swiggy's page) and not finished yet
 class SwiggyLogin(Base):
-    """A login started in the browser (phone + OTP on Swiggy's page) and not finished yet."""
-
     __tablename__ = "swiggy_login"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -263,9 +277,8 @@ class SwiggyLogin(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
 
+# The household's Swiggy login and chosen delivery address
 class SwiggyAccount(Base):
-    """The household's Swiggy login and chosen delivery address."""
-
     __tablename__ = "swiggy_account"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -283,13 +296,10 @@ class SwiggyAccount(Base):
     refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
+# A Swiggy product the household buys, linked to a pantry item and its pack size.
+# Products from order history have only a name; ones picked from search also have the
+# ids update_cart needs. The preferred product is the one a cart uses for its item.
 class SwiggyProduct(Base):
-    """A Swiggy product the household buys, linked to a pantry item and its pack size.
-
-    Products from order history have only a name; ones picked from search also carry the
-    ids `update_cart` needs. The preferred product is the one a cart uses for its item.
-    """
-
     __tablename__ = "swiggy_product"
     __table_args__ = (UniqueConstraint("household_id", "name_key"),)
 
@@ -319,13 +329,10 @@ class CheckoutStatus(StrEnum):
     UNKNOWN = "unknown"  # the answer was lost: check the Swiggy app before ordering again
 
 
+# One reviewed cart, and what happened when the household chose to order it.
+# The fingerprint covers the items, quantities, total and address the household saw;
+# an order is placed only while the live cart still has the same fingerprint.
 class SwiggyCheckout(Base):
-    """One reviewed cart, and what happened when the household chose to order it.
-
-    `fingerprint` covers the items, quantities, total and address the household saw; an
-    order is placed only while the live cart still has the same fingerprint.
-    """
-
     __tablename__ = "swiggy_checkout"
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -351,3 +358,81 @@ class SwiggyCheckout(Base):
     )
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+
+
+# --------------------------------------------------
+# 5. AGENT TABLES
+# --------------------------------------------------
+
+
+class AgentItemKind(StrEnum):
+    USER = "user"  # what the household wrote
+    ASSISTANT = "assistant"  # the agent's reply text
+    NOTE = "note"  # something the app tells the agent (an order confirmed in the app)
+    TOOL_CALL = "tool_call"
+    TOOL_OUTPUT = "tool_output"
+    OTHER = "other"  # model-specific items kept only to continue the conversation
+
+
+# One chat with the agent. Its items are in the model provider's own format, so a
+# conversation continues only with the provider that started it.
+class AgentConversation(Base):
+    __tablename__ = "agent_conversation"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(30))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+    items: Mapped[list["AgentItem"]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="AgentItem.id"
+    )
+
+
+class AgentItem(Base):
+    __tablename__ = "agent_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("agent_conversation.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[AgentItemKind] = mapped_column(_enum(AgentItemKind))
+    text: Mapped[str | None] = mapped_column(Text)  # readable form, for showing the chat
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)  # what is sent back to the model
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+    conversation: Mapped[AgentConversation] = relationship(back_populates="items")
+
+
+class ConfirmationStatus(StrEnum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    DECLINED = "declined"
+    SUPERSEDED = "superseded"  # a newer proposal replaced it
+
+
+# An order the agent proposed that only the household can place.
+# The model never places an order; the household's own tap on Confirm does.
+class AgentConfirmation(Base):
+    __tablename__ = "agent_confirmation"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    conversation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_conversation.id", ondelete="SET NULL"), index=True
+    )
+    checkout_id: Mapped[int] = mapped_column(
+        ForeignKey("swiggy_checkout.id", ondelete="CASCADE"), index=True
+    )
+    payment_choice: Mapped[str] = mapped_column(String(200))
+    summary: Mapped[str] = mapped_column(Text)  # what the household is asked to confirm
+    status: Mapped[ConfirmationStatus] = mapped_column(_enum(ConfirmationStatus))
+    outcome: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # Whether the agent has been told how it was decided (at the start of its next turn).
+    reported: Mapped[bool] = mapped_column(default=False, server_default=false())

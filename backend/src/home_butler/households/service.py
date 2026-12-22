@@ -1,47 +1,46 @@
-"""Households, their settings and profile, the people who live there, guests and absences."""
-
-from datetime import date, datetime
-
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
 from home_butler.core.clock import check_timezone, local_date
 from home_butler.core.errors import NotFoundError, NotReadyError
-from home_butler.db.models import AgeGroup, Diet, HeadcountChangeRow, Household, Member
+from home_butler.db.models import HeadcountChangeRow, Household, Member
 
-HOUSEHOLD_FIELDS = frozenset(
-    {
-        "name",
-        "timezone",
-        "order_every_days",
-        "buffer_days",
-        "weekly_budget_paise",
-        "home_meals_per_day",
-        "staple",
-        "meals_out_per_week",
-    }
-)
-MEMBER_FIELDS = frozenset({"name", "telegram_user_id", "age_group", "diet"})
+# Fields the update functions are allowed to change
+HOUSEHOLD_FIELDS = {
+    "name",
+    "timezone",
+    "order_every_days",
+    "buffer_days",
+    "weekly_budget_paise",
+    "home_meals_per_day",
+    "staple",
+    "meals_out_per_week",
+}
+MEMBER_FIELDS = {"name", "telegram_user_id", "age_group", "diet"}
 
 
-def _check_fields(changes: dict[str, object], allowed: frozenset[str]) -> None:
+def check_fields(changes, allowed):
     unknown = set(changes) - allowed
     if unknown:
         raise ValueError(f"Cannot change {', '.join(sorted(unknown))}")
 
 
-def get_household(session: Session, household_id: int) -> Household:
+# --------------------------------------------------
+# 1. HOUSEHOLDS
+# --------------------------------------------------
+
+
+def get_household(session, household_id):
     household = session.get(Household, household_id)
     if household is None:
         raise NotFoundError(f"Household {household_id} not found")
     return household
 
 
-def household_today(session: Session, household_id: int, now: datetime) -> date:
+def household_today(session, household_id, now):
     return local_date(now, get_household(session, household_id).timezone)
 
 
-def create_household(session: Session, name: str, timezone: str | None = None) -> Household:
+def create_household(session, name, timezone=None):
     household = Household(name=name.strip())
     if timezone is not None:
         household.timezone = check_timezone(timezone)
@@ -50,60 +49,54 @@ def create_household(session: Session, name: str, timezone: str | None = None) -
     return household
 
 
-def update_household(session: Session, household_id: int, **changes: object) -> Household:
-    """Change only the fields given (settings, budget and profile answers)."""
-    _check_fields(changes, HOUSEHOLD_FIELDS)
+def update_household(session, household_id, **changes):
+    # Change only the fields given (settings, budget and profile answers)
+    check_fields(changes, HOUSEHOLD_FIELDS)
     household = get_household(session, household_id)
+
     if "timezone" in changes:
         changes["timezone"] = check_timezone(str(changes["timezone"]))
+
     for field, value in changes.items():
         setattr(household, field, value)
+
     session.flush()
     return household
 
 
-def residents(session: Session, household_id: int) -> int:
+def residents(session, household_id):
     count = session.scalar(
         select(func.count()).select_from(Member).where(Member.household_id == household_id)
     )
     return count or 0
 
 
-def require_residents(session: Session, household_id: int) -> int:
+def require_residents(session, household_id):
     people = residents(session, household_id)
     if people == 0:
         raise NotReadyError("Add the people who live here first")
     return people
 
 
-# Members
+# --------------------------------------------------
+# 2. MEMBERS (THE PEOPLE WHO LIVE THERE)
+# --------------------------------------------------
 
 
-def get_member(session: Session, member_id: int) -> Member:
+def get_member(session, member_id):
     member = session.get(Member, member_id)
     if member is None:
         raise NotFoundError(f"Member {member_id} not found")
     return member
 
 
-def list_members(session: Session, household_id: int) -> list[Member]:
+def list_members(session, household_id):
     get_household(session, household_id)
-    return list(
-        session.scalars(
-            select(Member).where(Member.household_id == household_id).order_by(Member.id)
-        )
-    )
+    query = select(Member).where(Member.household_id == household_id).order_by(Member.id)
+    return list(session.scalars(query))
 
 
-def add_member(
-    session: Session,
-    household_id: int,
-    name: str,
-    *,
-    telegram_user_id: int | None = None,
-    age_group: AgeGroup | None = None,
-    diet: Diet | None = None,
-) -> Member:
+def add_member(session, household_id, name, telegram_user_id=None, age_group=None, diet=None):
     get_household(session, household_id)
     member = Member(
         household_id=household_id,
@@ -117,8 +110,8 @@ def add_member(
     return member
 
 
-def update_member(session: Session, member_id: int, **changes: object) -> Member:
-    _check_fields(changes, MEMBER_FIELDS)
+def update_member(session, member_id, **changes):
+    check_fields(changes, MEMBER_FIELDS)
     member = get_member(session, member_id)
     for field, value in changes.items():
         setattr(member, field, value)
@@ -126,37 +119,31 @@ def update_member(session: Session, member_id: int, **changes: object) -> Member
     return member
 
 
-def delete_member(session: Session, member_id: int) -> None:
+def delete_member(session, member_id):
     session.delete(get_member(session, member_id))
     session.flush()
 
 
-# Guests and people away
+# --------------------------------------------------
+# 3. GUESTS AND PEOPLE AWAY
+# --------------------------------------------------
 
 
-def list_headcount_changes(session: Session, household_id: int) -> list[HeadcountChangeRow]:
+def list_headcount_changes(session, household_id):
     get_household(session, household_id)
-    return list(
-        session.scalars(
-            select(HeadcountChangeRow)
-            .where(HeadcountChangeRow.household_id == household_id)
-            .order_by(HeadcountChangeRow.start)
-        )
+    query = (
+        select(HeadcountChangeRow)
+        .where(HeadcountChangeRow.household_id == household_id)
+        .order_by(HeadcountChangeRow.start)
     )
+    return list(session.scalars(query))
 
 
-def add_headcount_change(
-    session: Session,
-    household_id: int,
-    *,
-    start: date,
-    end: date,
-    delta: int,
-    note: str | None = None,
-) -> HeadcountChangeRow:
+def add_headcount_change(session, household_id, start, end, delta, note=None):
     get_household(session, household_id)
     if end < start:
         raise ValueError("end must be on or after start")
+
     row = HeadcountChangeRow(
         household_id=household_id, start=start, end=end, delta=delta, note=note
     )
@@ -165,7 +152,7 @@ def add_headcount_change(
     return row
 
 
-def delete_headcount_change(session: Session, change_id: int) -> None:
+def delete_headcount_change(session, change_id):
     row = session.get(HeadcountChangeRow, change_id)
     if row is None:
         raise NotFoundError(f"Headcount change {change_id} not found")

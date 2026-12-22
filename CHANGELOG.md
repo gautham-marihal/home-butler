@@ -19,6 +19,11 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 - Swiggy Instamart connection (official MCP server, `mcp` SDK): OAuth 2.1 + PKCE login with discovery and dynamic client registration, encrypted rotating tokens, delivery address, product search and go-to items, product links with pack sizes, cart from the plan with review, guarded checkout (confirmation, live cart match, offered payment methods, never retried, unknown outcomes settled by the household, helped by a read-only lookup of the likely order in recent Swiggy orders), UPI payment status and confirmation, delivery status, order-history import (`/api/households/{id}/swiggy/...`).
 - Purchase lines may have no price (Swiggy order history gives only totals) and keep their pack count; migration `0002`.
 
+- The agent (OpenAI Responses API for now, behind a provider-neutral interface): 17 tools over the pantry, plan, spending and Swiggy services; conversations kept in our database (`store: false` at OpenAI); order proposals the household confirms or declines (`/api/households/{id}/agent/...`), placed only through the guarded checkout; one turn at a time per conversation; migration `0003`. Settings `OPENAI_API_KEY` and `AGENT_MODEL` (no default model).
+
 ### Changed
+- Code rewritten in a simpler style (plain functions and dicts, numbered sections, few type hints); behaviour, API and database unchanged.
+- Checks relaxed to match: lint rules E, W, F, I, B; no strict type check (`mypy` removed); no coverage floor.
+- New dependency: `openai` (with `jiter`, `sniffio`).
 - Packages are managed with uv; `backend/uv.lock` pins every version.
 - The runtime image no longer contains pip (the app runs from its own environment).

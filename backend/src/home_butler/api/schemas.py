@@ -1,5 +1,3 @@
-"""Request and response shapes. Money is in rupees here and in paise in the database."""
-
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
@@ -8,7 +6,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from home_butler.db.models import (
     AgeGroup,
+    AgentItemKind,
     CheckoutStatus,
+    ConfirmationStatus,
     Diet,
     EstimateSource,
     PurchaseSource,
@@ -18,15 +18,24 @@ from home_butler.db.models import (
 from home_butler.pantry.units import BaseUnit
 from home_butler.pantry.usage import RateSource
 
+# Request and response shapes for the API. Money is in rupees here and in paise in the database.
+
+# --------------------------------------------------
+# 1. SHARED FIELD TYPES
+# --------------------------------------------------
+
 Rupees = Annotated[Decimal, Field(ge=0, max_digits=12, decimal_places=2)]
 Name = Annotated[str, Field(min_length=1, max_length=100)]
 
 
+# Response models read straight from database rows
 class Orm(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-# Households
+# --------------------------------------------------
+# 2. HOUSEHOLDS
+# --------------------------------------------------
 
 
 class HouseholdIn(BaseModel):
@@ -94,7 +103,9 @@ class HeadcountChangeOut(HeadcountChangeIn, Orm):
     household_id: int
 
 
-# Items and stock
+# --------------------------------------------------
+# 3. ITEMS AND STOCK
+# --------------------------------------------------
 
 
 class ItemIn(BaseModel):
@@ -160,7 +171,9 @@ class StockEventOut(Orm):
     purchase_line_id: int | None
 
 
-# Starting estimates
+# --------------------------------------------------
+# 4. STARTING ESTIMATES
+# --------------------------------------------------
 
 
 class EstimateIn(BaseModel):
@@ -196,7 +209,9 @@ class ConfirmEstimatesIn(BaseModel):
     corrections: list[PackAnswerForItemIn] = Field(default_factory=list)
 
 
-# Plan
+# --------------------------------------------------
+# 5. PLAN
+# --------------------------------------------------
 
 
 class PlanLineOut(BaseModel):
@@ -221,7 +236,9 @@ class PlanLineOut(BaseModel):
     needs_info: bool
 
 
-# Spending
+# --------------------------------------------------
+# 6. SPENDING
+# --------------------------------------------------
 
 
 class PurchaseLineIn(BaseModel):
@@ -270,7 +287,9 @@ class WeekSpendOut(BaseModel):
     over_budget: bool
 
 
-# Swiggy Instamart
+# --------------------------------------------------
+# 7. SWIGGY INSTAMART
+# --------------------------------------------------
 
 
 class SwiggyStatusOut(BaseModel):
@@ -458,3 +477,49 @@ class SwiggyImportOut(BaseModel):
     cancelled: int
     unreadable: int
     unlinked_names: list[str]
+
+
+# --------------------------------------------------
+# 8. AGENT
+# --------------------------------------------------
+
+
+class AgentMessageIn(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    conversation_id: int | None = Field(default=None, description="None starts a new one")
+
+
+class AgentProposalOut(Orm):
+    """An order the agent proposed: show `summary` with Confirm and Decline buttons."""
+
+    id: int
+    checkout_id: int
+    summary: str
+    status: ConfirmationStatus
+    outcome: str | None
+    created_at: datetime
+
+
+class AgentReplyOut(BaseModel):
+    conversation_id: int
+    reply: str
+    cut_short: bool
+    proposals: list[AgentProposalOut]
+
+
+class AgentMessageOut(BaseModel):
+    role: AgentItemKind = Field(description="user or assistant")
+    text: str
+    created_at: datetime
+
+
+class AgentConversationOut(BaseModel):
+    id: int
+    created_at: datetime
+    messages: list[AgentMessageOut]
+    proposals: list[AgentProposalOut] = Field(description="Waiting for Confirm or Decline")
+
+
+class AgentConfirmOut(BaseModel):
+    proposal: AgentProposalOut
+    checkout: SwiggyCheckoutOut

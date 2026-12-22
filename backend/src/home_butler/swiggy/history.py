@@ -1,46 +1,32 @@
-"""Past Swiggy Instamart orders into spending and the pantry.
-
-`get_orders` covers only the last 15 days and gives item names and pack counts, not pack sizes
-or item prices. Lines for linked products restock their items, which is what usage learns from;
-the rest wait in `unlinked_names` until the household links them.
-"""
-
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
-from typing import Any
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from home_butler.db.models import Purchase, PurchaseSource
 from home_butler.households.service import get_household
-from home_butler.spending.service import LineInput, record_purchase
+from home_butler.spending.service import record_purchase
 from home_butler.swiggy.accounts import instamart
 from home_butler.swiggy.catalog import money, product_by_name
-from home_butler.swiggy.gateway import SwiggyGateway
-from home_butler.swiggy.tools import Instamart
+
+# Past Swiggy Instamart orders into spending and the pantry.
+# get_orders covers only the last 15 days and gives item names and pack counts, not pack sizes
+# or item prices. Lines for linked products restock their items, which is what usage learns
+# from; the rest wait in catalog.unlinked_names until the household links them.
 
 PAGE_SIZE = 20
 MILLISECONDS_FROM = 1e11  # epoch numbers this large are in milliseconds
 MAX_PAGES = 10
 
 
-@dataclass
-class ImportSummary:
-    imported: int = 0
-    already_recorded: int = 0
-    still_active: int = 0
-    cancelled: int = 0
-    unreadable: int = 0
-    unlinked_names: set[str] = field(default_factory=set)
+# --------------------------------------------------
+# 1. READ ONE ORDER
+# --------------------------------------------------
 
 
-def order_moment(created_at: object, timezone: str) -> datetime | None:
-    """When an order was made; Swiggy's `createdAt` is ISO text or epoch seconds/milliseconds.
-
-    A time with no zone is taken as the household's local time.
-    """
+def order_moment(created_at, timezone):
+    # When an order was made. Swiggy's createdAt is ISO text or epoch seconds/milliseconds;
+    # a time with no zone is taken as the household's local time.
     text = str(created_at)
     try:
         if text.replace(".", "", 1).isdigit():
@@ -51,37 +37,50 @@ def order_moment(created_at: object, timezone: str) -> datetime | None:
         moment = datetime.fromisoformat(text)
     except (ValueError, OverflowError):
         return None
+
     if moment.tzinfo is None:
         return moment.replace(tzinfo=ZoneInfo(timezone))
     return moment
 
 
-def order_day(created_at: object, timezone: str) -> date | None:
-    """The household's local date of an order."""
+def order_day(created_at, timezone):
+    # The household's local date of an order
     moment = order_moment(created_at, timezone)
-    return None if moment is None else moment.astimezone(ZoneInfo(timezone)).date()
+    if moment is None:
+        return None
+    return moment.astimezone(ZoneInfo(timezone)).date()
 
 
-def is_cancelled(order: dict[str, Any]) -> bool:
-    statuses = (order.get(key) for key in ("status", "currentStatus", "historyStatus"))
-    return any("cancel" in str(status).lower() for status in statuses if status)
+def is_cancelled(order):
+    for key in ("status", "currentStatus", "historyStatus"):
+        status = order.get(key)
+        if status and "cancel" in str(status).lower():
+            return True
+    return False
 
 
-def order_total(order: dict[str, Any]) -> int | None:
+def order_total(order):
     bill = order.get("billDetails")
     grand = bill.get("grandTotal") if isinstance(bill, dict) else None
-    return money(grand if grand is not None else order.get("totalAmount"))
+    if grand is None:
+        return money(order.get("totalAmount"))
+    return money(grand)
 
 
-async def fetch_orders(im: Instamart, max_pages: int) -> list[dict[str, Any]]:
-    """Swiggy's recent orders, newest first, one page after another."""
-    orders: list[dict[str, Any]] = []
-    cursor: str | None = None
+# --------------------------------------------------
+# 2. FETCH RECENT ORDERS
+# --------------------------------------------------
+
+
+async def fetch_orders(im, max_pages):
+    # Swiggy's recent orders, newest first, one page after another
+    orders = []
+    cursor = None
     for _ in range(max_pages):
-        args: dict[str, Any] = {"count": PAGE_SIZE}
+        args = {"count": PAGE_SIZE}
         if cursor:
             args["cursor"] = cursor
-        data = (await im.call("get_orders", args)).data
+        data = (await im.call("get_orders", args))["data"]
         orders.extend(data.get("orders") or [])
         cursor = data.get("nextCursor")
         if not data.get("hasMore") or not cursor:
@@ -89,9 +88,12 @@ async def fetch_orders(im: Instamart, max_pages: int) -> list[dict[str, Any]]:
     return orders
 
 
-async def import_orders(
-    session: Session, gateway: SwiggyGateway, household_id: int, *, now: datetime
-) -> ImportSummary:
+# --------------------------------------------------
+# 3. IMPORT THEM INTO SPENDING
+# --------------------------------------------------
+
+
+async def import_orders(session, gateway, household_id, now):
     household = get_household(session, household_id)
     known = set(
         session.scalars(
@@ -100,26 +102,38 @@ async def import_orders(
             )
         )
     )
-    summary = ImportSummary()
+    summary = {
+        "imported": 0,
+        "already_recorded": 0,
+        "still_active": 0,
+        "cancelled": 0,
+        "unreadable": 0,
+        "unlinked_names": set(),
+    }
+
     async with instamart(session, gateway, household_id, now=now) as im:
         orders = await fetch_orders(im, MAX_PAGES)
 
     for order in orders:
         order_id = str(order.get("orderId") or "")
-        if not order_id or order_id in known:
-            summary.already_recorded += bool(order_id)
+        if not order_id:
+            continue
+        if order_id in known:
+            summary["already_recorded"] += 1
             continue
         if order.get("isActive"):
-            summary.still_active += 1  # imported once delivered
+            summary["still_active"] += 1  # imported once delivered
             continue
         if is_cancelled(order):
-            summary.cancelled += 1
+            summary["cancelled"] += 1
             continue
+
         day = order_day(order.get("createdAt"), household.timezone)
         total = order_total(order)
         if day is None or total is None:
-            summary.unreadable += 1
+            summary["unreadable"] += 1
             continue
+
         lines = []
         for raw in order.get("items") or []:
             name = str(raw.get("name") or "").strip()
@@ -127,20 +141,29 @@ async def import_orders(
                 continue
             quantity = raw.get("quantity")
             packs = float(quantity) if isinstance(quantity, int | float) else None
+
             product = product_by_name(session, household_id, name)
             if product is None:
-                summary.unlinked_names.add(name)
-            restock = product if product is not None and packs is not None else None
+                summary["unlinked_names"].add(name)
+
+            # Linked products with a pack count restock their item
+            amount = None
+            unit = None
+            if product is not None and packs is not None:
+                amount = packs * product.pack_amount if packs else None
+                unit = product.item.unit.value
+
             lines.append(
-                LineInput(
-                    description=name,
-                    price_paise=None,  # get_orders gives only the order total
-                    item_id=product.item_id if product else None,
-                    amount=packs * restock.pack_amount if restock and packs else None,
-                    unit=restock.item.unit.value if restock else None,
-                    packs=packs,
-                )
+                {
+                    "description": name,
+                    "price_paise": None,  # get_orders gives only the order total
+                    "item_id": product.item_id if product else None,
+                    "amount": amount,
+                    "unit": unit,
+                    "packs": packs,
+                }
             )
+
         record_purchase(
             session,
             household_id,
@@ -152,5 +175,5 @@ async def import_orders(
             external_id=order_id,
         )
         known.add(order_id)
-        summary.imported += 1
+        summary["imported"] += 1
     return summary

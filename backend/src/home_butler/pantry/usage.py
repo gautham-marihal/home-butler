@@ -1,58 +1,37 @@
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import timedelta
 from enum import StrEnum
-from itertools import pairwise
 
-# Average calendar month, so "X a month" maps to a daily rate.
+# Average calendar month, so "X a month" maps to a daily rate
 DAYS_PER_MONTH = 365.25 / 12
-
-HeadcountOn = Callable[[date], int]
 
 
 class RateSource(StrEnum):
-    """Where an item's usage rate came from, best first."""
-
+    # Where an item's usage rate came from, best first
     READINGS = "readings"  # stock went down between photos, bills or messages
     ORDERS = "orders"  # repeat purchases (Swiggy orders, bills)
     HOUSEHOLD = "household"  # the household's own "a pack lasts us N days"
     ESTIMATE = "estimate"  # Claude's profile-based estimate, confirmed by the household
 
 
-@dataclass(frozen=True)
-class StockReading:
-    """How much of an item was at home on a day (from a photo, bill, message or 'ran out')."""
-
-    day: date
-    amount: float
+# --------------------------------------------------
+# 1. PERSON-DAYS
+# --------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Restock:
-    day: date
-    amount: float
+def person_days(start, end, headcount_on):
+    # People eating at home, added up from start up to (not including) end
+    total = 0
+    for i in range((end - start).days):
+        total += headcount_on(start + timedelta(days=i))
+    return total
 
 
-@dataclass(frozen=True)
-class UsageEstimate:
-    rate_per_person_day: float
-    person_days: float
-    days: int  # calendar days of history behind the rate
+# --------------------------------------------------
+# 2. RATE FROM "A PACK LASTS US N DAYS"
+# --------------------------------------------------
 
 
-@dataclass(frozen=True)
-class RateChoice:
-    rate_per_person_day: float
-    source: RateSource
-
-
-def person_days(start: date, end: date, headcount_on: HeadcountOn) -> int:
-    """People eating at home summed over the days from `start` up to, not including, `end`."""
-    return sum(headcount_on(start + timedelta(days=i)) for i in range((end - start).days))
-
-
-def rate_from_pack(pack_amount: float, lasts_days: int, people: int) -> float:
-    """Per-person daily rate from 'a pack of this size lasts us N days'."""
+def rate_from_pack(pack_amount, lasts_days, people):
     if people <= 0 or lasts_days <= 0:
         raise ValueError("people and lasts_days must be positive")
     if pack_amount <= 0:
@@ -60,78 +39,104 @@ def rate_from_pack(pack_amount: float, lasts_days: int, people: int) -> float:
     return pack_amount / (lasts_days * people)
 
 
-def learn_from_readings(
-    readings: Sequence[StockReading],
-    restocks: Sequence[Restock],
-    headcount_on: HeadcountOn,
-) -> UsageEstimate | None:
-    """Usage learned from how stock went down between readings.
+# --------------------------------------------------
+# 3. LEARN FROM STOCK READINGS
+# --------------------------------------------------
 
-    Between two readings, used = earlier amount + restocked in between - later amount.
-    Intervals where that comes out negative mean a reading was wrong, so they are skipped.
-    """
-    ordered = sorted(readings, key=lambda r: r.day)
+
+def learn_from_readings(readings, restocks, headcount_on):
+    # readings and restocks are dicts with "day" and "amount".
+    # Between two readings: used = earlier amount + restocked in between - later amount.
+    # A negative result means a reading was wrong, so that interval is skipped.
+    ordered = sorted(readings, key=lambda r: r["day"])
+
     used_total = 0.0
     eaters_total = 0
     days_total = 0
-    for earlier, later in pairwise(ordered):
-        if later.day <= earlier.day:
+
+    for i in range(1, len(ordered)):
+        earlier = ordered[i - 1]
+        later = ordered[i]
+        if later["day"] <= earlier["day"]:
             continue
-        added = sum(r.amount for r in restocks if earlier.day < r.day <= later.day)
-        used = earlier.amount + added - later.amount
-        eaters = person_days(earlier.day, later.day, headcount_on)
+
+        added = 0
+        for r in restocks:
+            if earlier["day"] < r["day"] <= later["day"]:
+                added += r["amount"]
+
+        used = earlier["amount"] + added - later["amount"]
+        eaters = person_days(earlier["day"], later["day"], headcount_on)
         if used < 0 or eaters == 0:
             continue
+
         used_total += used
         eaters_total += eaters
-        days_total += (later.day - earlier.day).days
+        days_total += (later["day"] - earlier["day"]).days
+
     if eaters_total == 0:
         return None
-    return UsageEstimate(used_total / eaters_total, eaters_total, days_total)
+
+    return {
+        "rate_per_person_day": used_total / eaters_total,
+        "person_days": eaters_total,
+        "days": days_total,  # calendar days of history behind the rate
+    }
 
 
-def learn_from_orders(
-    restocks: Sequence[Restock], headcount_on: HeadcountOn
-) -> UsageEstimate | None:
-    """Usage learned from repeat purchases alone, with no readings needed.
+# --------------------------------------------------
+# 4. LEARN FROM REPEAT ORDERS
+# --------------------------------------------------
 
-    A household re-buys an item when it is running low, so everything bought before the
-    latest purchase was used up between the first and the latest purchase.
-    """
-    by_day: dict[date, float] = {}
+
+def learn_from_orders(restocks, headcount_on):
+    # People re-buy when running low, so everything bought before the latest
+    # purchase was used up between the first and the latest purchase.
+    by_day = {}
     for r in restocks:
-        by_day[r.day] = by_day.get(r.day, 0.0) + r.amount
+        by_day[r["day"]] = by_day.get(r["day"], 0.0) + r["amount"]
+
     days = sorted(by_day)
-    if len(days) < 2:  # noqa: PLR2004  (a rate needs a start and an end)
+    if len(days) < 2:
         return None
-    used = sum(by_day[d] for d in days[:-1])
+
+    used = 0.0
+    for day in days[:-1]:
+        used += by_day[day]
+
     eaters = person_days(days[0], days[-1], headcount_on)
     if eaters == 0:
         return None
-    return UsageEstimate(used / eaters, eaters, (days[-1] - days[0]).days)
+
+    return {
+        "rate_per_person_day": used / eaters,
+        "person_days": eaters,
+        "days": (days[-1] - days[0]).days,
+    }
 
 
-def choose_rate(
-    from_readings: UsageEstimate | None,
-    from_orders: UsageEstimate | None,
-    household_rate: float | None,
-    confirmed_estimate: float | None,
-    min_history_days: int,
-) -> RateChoice | None:
-    """Best available rate, or None when we know nothing yet.
+# --------------------------------------------------
+# 5. PICK THE BEST RATE
+# --------------------------------------------------
 
-    Order: real history covering at least `min_history_days`, then the household's own
-    answer, then the confirmed estimate, then whatever thin history there is.
-    """
+
+def choose_rate(from_readings, from_orders, household_rate, confirmed_estimate, min_history_days):
+    # Order: real history of at least min_history_days, then the household's own answer,
+    # then the confirmed estimate, then whatever thin history there is. None if nothing.
     learned = [(from_readings, RateSource.READINGS), (from_orders, RateSource.ORDERS)]
+
     for usage, source in learned:
-        if usage is not None and usage.days >= min_history_days:
-            return RateChoice(usage.rate_per_person_day, source)
+        if usage is not None and usage["days"] >= min_history_days:
+            return {"rate_per_person_day": usage["rate_per_person_day"], "source": source}
+
     if household_rate is not None:
-        return RateChoice(household_rate, RateSource.HOUSEHOLD)
+        return {"rate_per_person_day": household_rate, "source": RateSource.HOUSEHOLD}
+
     if confirmed_estimate is not None:
-        return RateChoice(confirmed_estimate, RateSource.ESTIMATE)
+        return {"rate_per_person_day": confirmed_estimate, "source": RateSource.ESTIMATE}
+
     for usage, source in learned:
         if usage is not None:
-            return RateChoice(usage.rate_per_person_day, source)
+            return {"rate_per_person_day": usage["rate_per_person_day"], "source": source}
+
     return None

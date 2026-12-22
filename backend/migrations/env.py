@@ -7,6 +7,10 @@ from home_butler.db import models  # noqa: F401  (registers tables on Base.metad
 from home_butler.db.base import Base
 from home_butler.db.session import make_engine
 
+# --------------------------------------------------
+# 1. SETTINGS
+# --------------------------------------------------
+
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
@@ -15,7 +19,13 @@ target_metadata = Base.metadata
 database_url = get_settings().database_url
 
 
-def run_offline() -> None:
+# --------------------------------------------------
+# 2. RUN THE MIGRATIONS
+# --------------------------------------------------
+
+
+def run_offline():
+    # Writes the SQL out instead of running it
     context.configure(
         url=database_url,
         target_metadata=target_metadata,
@@ -26,10 +36,10 @@ def run_offline() -> None:
         context.run_migrations()
 
 
-def run_online() -> None:
+def run_online():
     engine = make_engine(database_url)
     with engine.connect() as connection:
-        # Batch mode lets SQLite alter tables by copying them.
+        # Batch mode lets SQLite alter tables by copying them
         context.configure(
             connection=connection, target_metadata=target_metadata, render_as_batch=True
         )

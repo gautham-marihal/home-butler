@@ -1,20 +1,24 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+# --------------------------------------------------
+# 1. TIME HELPERS
+# --------------------------------------------------
 
-def utc_now() -> datetime:
+
+def utc_now():
     return datetime.now(UTC)
 
 
-def check_timezone(name: str) -> str:
-    """Return `name` if it is a real IANA time zone such as Asia/Kolkata."""
+def check_timezone(name):
+    # Only real IANA zones such as Asia/Kolkata are allowed
     try:
         ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError(f"Unknown time zone: {name!r}") from exc
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ValueError(f"Unknown time zone: {name!r}") from e
     return name
 
 
-def local_date(now: datetime, timezone: str) -> date:
-    """The household's calendar date: servers run on UTC, households do not."""
+def local_date(now, timezone):
+    # Servers run on UTC, but "today" is the household's own date
     return now.astimezone(ZoneInfo(timezone)).date()
