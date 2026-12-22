@@ -75,3 +75,16 @@ def test_json_logs_carry_the_request_id(capsys):
     assert entry["message"] == "hello there"
     assert entry["request_id"] == "req-42"
     assert entry["level"] == "INFO"
+
+
+def test_bot_tokens_never_reach_the_logs(capsys):
+    configure_logging("INFO", json_logs=False)
+    # A made-up token in the shape Telegram uses (test input)
+    url = "https://api.telegram.org/bot123456:TEST-token_value/getMe"
+    logging.getLogger("home_butler.test").warning("Request %s failed", url)
+    logging.getLogger("httpx").info("HTTP Request: POST %s", url)  # quieted: not shown
+
+    err = capsys.readouterr().err
+    assert "TEST-token_value" not in err
+    assert "Request https://api.telegram.org/bot<hidden>/getMe failed" in err
+    assert "HTTP Request" not in err

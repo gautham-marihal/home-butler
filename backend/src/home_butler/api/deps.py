@@ -9,6 +9,9 @@ from home_butler.agent.openai_model import make_openai_model
 from home_butler.core.clock import utc_now
 from home_butler.core.config import get_settings
 from home_butler.db.session import get_session
+from home_butler.inputs.photos import make_photo_reader
+from home_butler.inputs.speech import make_speaker
+from home_butler.inputs.voice import make_transcriber
 from home_butler.swiggy.gateway import SwiggyGateway, gateway_from_settings
 
 # --------------------------------------------------
@@ -31,6 +34,24 @@ def get_swiggy():
 def get_agent_model():
     # The agent's model (OpenAI for now). Refuses with a clear message until it is set up.
     return make_openai_model(get_settings())
+
+
+@lru_cache
+def get_transcriber():
+    # Voice notes to text (OpenAI for now). Refuses with a clear message until it is set up.
+    return make_transcriber(get_settings())
+
+
+@lru_cache
+def get_speaker():
+    # Spoken replies (ElevenLabs). Refuses until it is set up; the bot then sends text only.
+    return make_speaker(get_settings())
+
+
+@lru_cache
+def get_photo_reader():
+    # Photos and video frames read by the agent's model. Refuses until it is set up.
+    return make_photo_reader(get_settings())
 
 
 @lru_cache

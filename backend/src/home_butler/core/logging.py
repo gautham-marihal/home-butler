@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from contextvars import ContextVar
 from datetime import UTC, datetime
 
@@ -18,7 +19,27 @@ def add_request_id(record):
 
 
 # --------------------------------------------------
-# 2. JSON LOGS (one JSON object per line, for production)
+# 2. KEEP SECRETS OUT OF THE LOGS
+# --------------------------------------------------
+
+# Telegram puts the bot token in every request URL (https://api.telegram.org/bot<token>/...)
+BOT_TOKEN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+# HTTP libraries log every request URL at INFO; only their warnings are kept
+NOISY_LOGGERS = ("httpx", "httpx2", "httpcore")
+
+
+def hide_secrets(record):
+    message = record.getMessage()
+    hidden = BOT_TOKEN.sub("bot<hidden>", message)
+    if hidden != message:
+        record.msg = hidden
+        record.args = None
+    return True
+
+
+# --------------------------------------------------
+# 3. JSON LOGS (one JSON object per line, for production)
 # --------------------------------------------------
 
 
@@ -38,13 +59,14 @@ class JsonFormatter(logging.Formatter):
 
 
 # --------------------------------------------------
-# 3. SET UP LOGGING
+# 4. SET UP LOGGING
 # --------------------------------------------------
 
 
 def configure_logging(level, json_logs):
     handler = logging.StreamHandler()
     handler.addFilter(add_request_id)
+    handler.addFilter(hide_secrets)
 
     if json_logs:
         handler.setFormatter(JsonFormatter())
@@ -55,3 +77,5 @@ def configure_logging(level, json_logs):
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level.upper())
+    for name in NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)

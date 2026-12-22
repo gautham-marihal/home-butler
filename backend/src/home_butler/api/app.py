@@ -1,6 +1,7 @@
 import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 import httpx2
@@ -10,10 +11,21 @@ from sqlalchemy.exc import IntegrityError
 
 from home_butler import __version__
 from home_butler.agent.model import AgentBusyError, AgentUnavailableError
+from home_butler.api.deps import (
+    get_agent_locks,
+    get_agent_model,
+    get_photo_reader,
+    get_speaker,
+    get_swiggy,
+    get_transcriber,
+)
 from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy
-from home_butler.core.config import get_settings
+from home_butler.bot.telegram_app import build_bot, start_bot, stop_bot
+from home_butler.core.config import admin_ids, get_settings
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.core.logging import configure_logging, request_id
+from home_butler.db.session import get_sessionmaker
+from home_butler.inputs.video import extract_frames
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import (
     SwiggyAuthError,
@@ -34,10 +46,42 @@ def error_response(code, exc, error=None):
     return JSONResponse(status_code=code, content=content)
 
 
-def create_app():
+@asynccontextmanager
+async def telegram_lifespan(app):
+    # Runs the Telegram bot next to the web app, sharing its agent, Swiggy and locks
+    settings = get_settings()
+    if settings.telegram_bot_token is None or not settings.telegram_bot_token.get_secret_value():
+        log.info("TELEGRAM_BOT_TOKEN is not set: the Telegram bot is off")
+        yield
+        return
+
+    deps = {
+        "get_model": get_agent_model,
+        "get_transcriber": get_transcriber,
+        "get_speaker": get_speaker,
+        "get_photo_reader": get_photo_reader,
+        "get_frames": extract_frames,
+        "gateway": get_swiggy(),
+        "locks": get_agent_locks(),
+        "admins": admin_ids(settings),
+        "sessions": get_sessionmaker(),
+        "bot_username": None,
+    }
+    bot = build_bot(settings.telegram_bot_token.get_secret_value(), deps)
+    await start_bot(bot)
+    try:
+        yield
+    finally:
+        await stop_bot(bot)
+
+
+def create_app(with_bot=False):
+    # with_bot: also run the Telegram bot (long polling) while the app runs, when
+    # TELEGRAM_BOT_TOKEN is set. Tests leave it off.
     settings = get_settings()
     configure_logging(settings.log_level, json_logs=settings.app_env == "production")
-    app = FastAPI(title="Home Butler", version=__version__)
+    lifespan = telegram_lifespan if with_bot else None
+    app = FastAPI(title="Home Butler", version=__version__, lifespan=lifespan)
 
     # --------------------------------------------------
     # 1. LOG EVERY REQUEST
