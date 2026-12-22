@@ -55,7 +55,7 @@ class Staple(StrEnum):
 
 class EstimateSource(StrEnum):
     HOUSEHOLD = "household"  # "a 5 kg bag lasts us 3 weeks": their own answer, no OK needed
-    PROFILE = "profile"  # Claude's estimate from the household profile: needs their OK
+    PROFILE = "profile"  # estimate from the household profile (published figures): needs their OK
 
 
 class PurchaseSource(StrEnum):

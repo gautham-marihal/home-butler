@@ -5,8 +5,8 @@ from home_butler.households.service import get_household, require_residents
 from home_butler.pantry.items import get_household_item, get_item, in_item_unit
 from home_butler.pantry.usage import DAYS_PER_MONTH, rate_from_pack
 
-# Starting usage for items with no history: the household's own answers, and Claude's
-# profile-based estimates which the household confirms once.
+# Starting usage for items with no history: the household's own answers, and the
+# profile estimates (pantry/profile.py) which the household confirms once.
 
 
 # --------------------------------------------------
@@ -52,7 +52,7 @@ def apply_pack_answer(session, item_id, pack_amount, unit, lasts_days, on):
 
 
 # --------------------------------------------------
-# 3. CLAUDE'S PROFILE-BASED ESTIMATE
+# 3. PROFILE-BASED ESTIMATE
 # --------------------------------------------------
 
 

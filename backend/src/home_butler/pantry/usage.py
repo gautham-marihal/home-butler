@@ -10,7 +10,7 @@ class RateSource(StrEnum):
     READINGS = "readings"  # stock went down between photos, bills or messages
     ORDERS = "orders"  # repeat purchases (Swiggy orders, bills)
     HOUSEHOLD = "household"  # the household's own "a pack lasts us N days"
-    ESTIMATE = "estimate"  # Claude's profile-based estimate, confirmed by the household
+    ESTIMATE = "estimate"  # profile-based estimate (published figures), confirmed by the household
 
 
 # --------------------------------------------------

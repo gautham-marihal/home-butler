@@ -301,6 +301,34 @@ def test_items_plan_and_spending(client):
     assert bought["purchases"][0]["store"] == "Test store"
 
 
+def test_profile_estimates_then_one_ok(client):
+    hid = make_home(client)
+    client.patch(f"/api/households/{hid}", json={"staple": "rice"})
+    client.post(f"/api/households/{hid}/items", json={"name": "Rice", "unit": "kg"})
+    client.post(f"/api/households/{hid}/items", json={"name": "Tea", "unit": "g"})
+    picks = {
+        "items": [
+            {"item": "rice", "food_group": "rice"},
+            {"item": "Tea", "food_group": "none"},
+        ]
+    }
+    estimated, waiting = run_tools(
+        client, hid, ("estimate_from_profile", picks), ("get_plan", {"cover_days": None})
+    )
+    [rice] = estimated["estimated"]
+    assert rice["item"] == "Rice"
+    assert "ICMR-NIN My Plate" in rice["basis"]
+    assert estimated["skipped"] == [{"item": "Tea", "why": "no published figure for this item"}]
+    assert "confirm them all once" in estimated["next"]
+    rice_line = [i for i in waiting["items"] if i["name"] == "Rice"][0]
+    assert rice_line["awaiting_confirmation"] is True
+
+    (confirmed,) = run_tools(client, hid, ("confirm_profile_estimates", {}))
+    assert confirmed == {"confirmed": ["Rice"]}
+    pending = client.get(f"/api/households/{hid}/estimates/pending").json()
+    assert pending == []
+
+
 # --------------------------------------------------
 # 4. ORDERING: THE AGENT PROPOSES, ONLY THE HOUSEHOLD'S TAP ORDERS
 # --------------------------------------------------

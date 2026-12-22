@@ -171,6 +171,27 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
 - **Checks relaxed to match:** lint rules E, W, F, I, B; `mypy` removed from dev dependencies, CI and pre-commit; no coverage floor (coverage is still reported, at 96%).
 - **Verified:** ruff, format, 248 tests, migrations up / check / down, `uv lock --check`.
 
+## 2026-12-22 · Phase 3 (part B): first-time estimates from published figures
+
+**Sources, read from the documents themselves** (text extracted locally with `pdftotext`):
+- ICMR-NIN *My Plate for the Day* (2,000 kcal), policy brief by R. Hemalatha, 2023, page 2: per person per day, cereals 250 g, pulses 85 g, milk/curd 300 ml, fats and oils 27 g (also vegetables 400 g, fruit 100 g, nuts 35 g, and a sugar limit of 25–30 g, which aren't used).
+- NSSO *Household Consumption Expenditure Survey 2022-23*, NSS Report 591, Statements 5R/5U (pages S27–S29): per person per month, rural rice 5.321 kg, wheat 3.935 kg; urban rice 4.281 kg, wheat 3.583 kg.
+
+**Not available:**
+- NSSO's per-person amounts for pulses, milk and oil are in appendix table A10S, which isn't in the report PDF and couldn't be found online.
+- ICMR-NIN's 2024 guideline (amounts by age group): its link returns "not found", and the booklet version is mostly images.
+
+**Decisions (from the household):**
+
+| Decision | Why |
+|---|---|
+| My Plate amounts per person, with cereals split by NSSO's urban rice:wheat ratio when the household eats both | All groups are covered by a verified figure; the split reflects real eating |
+| Everyone counts as one adult portion | The verified figures are adult amounts; the household corrects at the one-time OK |
+| The model only picks each item's food group; code does the numbers | Numbers stay checkable and cited |
+| Items measured differently from the figure (oil in litres) are not guessed | A conversion factor would be a number from memory |
+
+**Verified:** ruff, format, 258 tests (10 new), migrations clean (no schema change).
+
 ---
 
 ## Open items
@@ -182,9 +203,10 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
   - whether order history uses the same item names as the cart.
 - **One small real order,** only with an explicit go-ahead.
 - **Unconfirmed:** whether the MCP client can retry on a connection that dropped mid-call, or needs to reconnect first.
+- **Later, if found:** NSSO table A10S (pulses, milk, oil per person) and ICMR-NIN amounts by age group, to refine the estimates.
 - **Live check of the agent** (needs `OPENAI_API_KEY` and `AGENT_MODEL` in `.env`): that the chosen model accepts strict tools, `store: false` and encrypted reasoning, and a real conversation end to end.
 - **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because the agent's model provider (OpenAI for now) processes household data outside India.
 
 ## Next
 
-Phase 3, part B: first-time usage estimates from the household profile, using figures from ICMR-NIN's dietary guidelines and NSSO's household consumption survey (2022-23), checked against the sources and cited.
+Phase 4: the Telegram bot, with text first, then photos, bills, voice notes and short kitchen videos.

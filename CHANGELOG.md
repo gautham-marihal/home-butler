@@ -21,6 +21,8 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 
 - The agent (OpenAI Responses API for now, behind a provider-neutral interface): 17 tools over the pantry, plan, spending and Swiggy services; conversations kept in our database (`store: false` at OpenAI); order proposals the household confirms or declines (`/api/households/{id}/agent/...`), placed only through the guarded checkout; one turn at a time per conversation; migration `0003`. Settings `OPENAI_API_KEY` and `AGENT_MODEL` (no default model).
 
+- First-time estimates from published figures (`pantry/profile.py`): ICMR-NIN *My Plate for the Day* amounts per person, cereals split by the household's staple (NSSO HCES 2022-23 urban rice:wheat when both), lowered for meals out. The agent picks each item's food group (`estimate_from_profile`) and confirms them only after the household says yes (`confirm_profile_estimates`).
+
 ### Changed
 - Code rewritten in a simpler style (plain functions and dicts, numbered sections, few type hints); behaviour, API and database unchanged.
 - Checks relaxed to match: lint rules E, W, F, I, B; no strict type check (`mypy` removed); no coverage floor.

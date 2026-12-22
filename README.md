@@ -4,7 +4,7 @@ A private household butler. Tell it what you have at home — by message, photo,
 
 You use it through a **Telegram bot** and a **voice shopping web page** (talk, and get one finished list back — no scrolling). Both run on one Python backend.
 
-> Status: phases 1–3 of 7 — backend core, pantry maths, the Swiggy Instamart connection and the agent (profile estimates from Indian dietary data still to come in phase 3). See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
+> Status: phases 1–3 of 7 — backend core, pantry maths, the Swiggy Instamart connection, and the agent with first-time estimates from published Indian figures. See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
 
 ## How it works
 
@@ -23,7 +23,7 @@ Telegram bot ─┐                   ┌─ Voice web page + dashboard
   1. **Readings** covering at least a week: how stock went down between photos, bills or messages (restocks counted, impossible readings skipped).
   2. **Orders** covering at least a week: repeat purchases alone. People re-buy when running low, so what was bought before the latest order was used up since the first one.
   3. **The household's own answer**: "a 5 kg bag lasts us 3 weeks", asked once per item with no history. No OK needed: it is their data.
-  4. **Confirmed estimate**: the agent's estimate from the household profile (ages, diet, home meals, rice/roti, eating out). The household confirms or corrects all estimates once; unconfirmed estimates are never ordered.
+  4. **Confirmed estimate**: from published figures and the household profile (see [First-time estimates](#first-time-estimates)). The household confirms or corrects all estimates once; unconfirmed estimates are never ordered.
 - **First-week check**: a week after setup, items still running on an answer or estimate are flagged `check_due`; one photo then gives a week of real readings, which take over.
 - **Stock today** = last reading (or last purchase) + purchases since − what the household has eaten since.
 - **Days left** = stock ÷ (rate × people at home). Items used by the whole house (oil, salt) can be set as not per person.
@@ -33,6 +33,24 @@ Telegram bot ─┐                   ┌─ Voice web page + dashboard
 - Every plan line says where its rate came from (`rate_source`); items with nothing known are marked `needs_info`.
 
 **Spending**: purchases (Swiggy orders, bills, manual entries) are stored with their lines in paise. A purchase with amounts also restocks the pantry. `GET /api/households/{id}/spending` gives weekly totals (Monday to Sunday) by category, against the weekly budget when one is set.
+
+## First-time estimates
+
+For items with no history and no "a pack lasts us…" answer, the butler can start from published Indian figures. The agent only says which food group an item is (rice, wheat, pulses, milk, oil, or none); the amounts are worked out in `pantry/profile.py`.
+
+| Food group | Per person per day | Source |
+|---|---|---|
+| Cereals | 250 g | ICMR-NIN, *My Plate for the Day* (2,000 kcal), policy brief by R. Hemalatha, 2023, p. 2 |
+| Pulses (eggs, fish or meat can replace part) | 85 g | same |
+| Milk or curd | 300 ml | same |
+| Fats and oils | 27 g | same |
+
+- **Rice or roti:** cereals go to the household's staple. When they eat both, cereals are split the way urban India does: rice 4.281 kg and wheat 3.583 kg per person a month (NSSO *Household Consumption Expenditure Survey 2022-23*, NSS Report 591, Statement 5U, p. S29).
+- **Meals out** lower the amounts, using the household's own answers (meals at home a day, meals out a week).
+- **Several items in one group** (two dals) share its amount equally.
+- **Not guessed:** an item measured differently from the figure (oil in litres, since the figure is in grams), items used by the house as a whole, and anything outside these groups. The butler asks how long a pack lasts instead.
+- **Everyone counts as one adult portion.** The sources give adult amounts; the household corrects any item when it confirms.
+- Every estimate shows its basis, waits for the household's one-time OK, and gives way to a week of real use.
 
 ## Swiggy Instamart
 
@@ -131,7 +149,7 @@ The image runs as a non-root user, applies migrations on start, has a health che
 
 1. ✅ Backend core: database, pantry maths, household setup API
 2. ✅ Swiggy Instamart: login, search, cart, guarded checkout, payment, tracking, order history
-3. 🔶 Agent with pantry and shopping tools (built); profile estimates from Indian dietary data (next)
+3. ✅ Agent with pantry and shopping tools; first-time estimates from published Indian figures
 4. Telegram bot: text, photo, bill, voice note, video
 5. Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
 6. Scheduler: weekly list, low-stock alerts, spend summary
