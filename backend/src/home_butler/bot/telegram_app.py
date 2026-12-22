@@ -1,7 +1,15 @@
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    MenuButtonDefault,
+    MenuButtonWebApp,
+    MessageEntity,
+    WebAppInfo,
+)
 from telegram.constants import ChatType
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -42,12 +50,27 @@ def build_bot(token, deps):
     return app
 
 
-async def start_bot(app):
+async def start_bot(app, public_url=None):
     await app.initialize()
     app.bot_data["deps"]["bot_username"] = app.bot.username
+    await set_menu_button(app.bot, public_url)
     await app.start()
     await app.updater.start_polling()
     log.info("Telegram bot @%s is polling", app.bot.username)
+
+
+async def set_menu_button(bot, public_url):
+    # "Open Pantrio" opens the web app inside Telegram; without PUBLIC_URL the button goes
+    # back to the normal command list (an old tunnel address would not work any more)
+    if public_url:
+        url = public_url.rstrip("/") + "/app/"
+        button = MenuButtonWebApp(text="Open Pantrio", web_app=WebAppInfo(url=url))
+    else:
+        button = MenuButtonDefault()
+    try:
+        await bot.set_chat_menu_button(menu_button=button)
+    except TelegramError as exc:
+        log.warning("Could not set the menu button: %s", exc)
 
 
 async def stop_bot(app):

@@ -507,3 +507,22 @@ class PhotoReading(Base):
     outcome: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
+# --------------------------------------------------
+# 7. WEB APP SIGN-IN
+# --------------------------------------------------
+
+
+# A one-time browser login: the page holds the code, the bot approves it (see web/auth.py).
+# Only a hash of the code is stored.
+class WebLogin(Base):
+    __tablename__ = "web_login"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    approved_by: Mapped[int | None] = mapped_column(BigInteger)  # Telegram user id
+    approved_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

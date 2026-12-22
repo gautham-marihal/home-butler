@@ -16,6 +16,7 @@ from home_butler.pantry import items
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import SwiggyError
+from home_butler.web import auth
 
 # What the bot says and does, without Telegram itself (telegram_app.py does the sending).
 #
@@ -44,6 +45,7 @@ STRANGER = (
 )
 ADMIN_START = "Welcome! Start your household with /newhousehold <name>, e.g. /newhousehold Our home"
 CHECK_PAYMENT = "I've paid - check"
+WEB_LOGIN = "login_"  # /start login_<code> comes from the web app's login page
 
 
 def reply(text, buttons=None):
@@ -76,6 +78,8 @@ async def on_command(session, deps, msg, command, args, now):
     if command == "start":
         if msg["is_group"]:
             return [reply("Send /link here to use me in this group.")]
+        if args and args[0].startswith(WEB_LOGIN):
+            return web_login_question(member, msg, args[0].removeprefix(WEB_LOGIN))
         if args:
             return join_with_invite(session, msg, args[0], now)
         if member is not None:
@@ -134,6 +138,18 @@ async def on_command(session, deps, msg, command, args, now):
         return [reply("Fresh start. What do you need?")]
 
     return [reply(HELP)]
+
+
+def web_login_question(member, msg, code):
+    # Opened from the web app's "Log in with Telegram": ask first, so a link someone else
+    # sent cannot log their browser into this household
+    if member is None:
+        return [reply(STRANGER.format(user_id=msg["user_id"]))]
+    text = (
+        "Log in to Pantrio on the web?\n"
+        'Only tap if you just pressed "Log in with Telegram" yourself.'
+    )
+    return [reply(text, [("Log in on the web", f"weblogin:{code}")])]
 
 
 def join_with_invite(session, msg, code, now):
@@ -310,6 +326,14 @@ def proposal_reply(proposal):
 
 
 async def on_button(session, deps, msg, data, now):
+    if data.startswith("weblogin:"):
+        try:
+            auth.approve_login(session, data.removeprefix("weblogin:"), msg["user_id"], now)
+        except NotFoundError as exc:
+            return {"answer": short(exc), "reply": reply(str(exc))}
+        text = "You are logged in on the web. Go back to your browser."
+        return {"answer": "Logged in", "reply": reply(text)}
+
     parts = data.split(":")
     if len(parts) != 3 or not parts[2].isdigit():
         return {"answer": "This button is not used any more", "reply": None}

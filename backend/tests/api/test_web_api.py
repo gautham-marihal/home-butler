@@ -1,0 +1,370 @@
+import base64
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from home_butler.api import app as app_module
+from home_butler.api.deps import get_swiggy, get_transcriber
+from home_butler.api.routes import web as web_routes
+from home_butler.api.routes.web import get_bot_token, optional_speaker
+from home_butler.bot import chat
+from home_butler.core.config import Settings
+from home_butler.db.models import Member, TelegramChat
+from home_butler.web import auth
+from tests.agent_fakes import say
+from tests.api.test_agent_api import order_script, use_model
+from tests.api.test_swiggy_api import make_home, milk_in_plan, ready_home
+from tests.conftest import NOW
+from tests.integration.test_bot import make_deps, private
+from tests.swiggy_fakes import fake_swiggy
+from tests.unit.test_web_auth import TOKEN, signed_init_data
+
+# The web app's API (/web/...): signing in, the list, talking, ordering and the dashboard.
+# Telegram user ids, the bot token and the bot's username are test inputs; the model is the
+# scripted FakeModel and Swiggy the fakes in tests/swiggy_fakes.py.
+
+OWNER = 1001  # test Telegram user ids
+NEIGHBOUR = 1002
+STRANGER = 1003
+BOT = "test_butler_bot"
+
+
+# --------------------------------------------------
+# 1. HELPERS
+# --------------------------------------------------
+
+
+@pytest.fixture
+def web(client):
+    # The app as the web page sees it: a bot token, a running bot and the fake Swiggy
+    fakes = fake_swiggy()
+    client.app.dependency_overrides[get_bot_token] = lambda: TOKEN
+    client.app.dependency_overrides[get_swiggy] = lambda: fakes["gateway"]
+    client.app.state.bot_username = BOT
+    return fakes
+
+
+def on_telegram(session, hid, user_id):
+    # The household's first member uses this Telegram account
+    member = session.query(Member).filter_by(household_id=hid).order_by(Member.id).first()
+    member.telegram_user_id = user_id
+    session.commit()
+    return member
+
+
+def bearer(user_id):
+    return {"Authorization": f"Bearer {auth.make_session(TOKEN, user_id)}"}
+
+
+def home_on_telegram(client, session, user_id=OWNER):
+    hid = make_home(client)
+    on_telegram(session, hid, user_id)
+    return hid
+
+
+def post_ok(client, url, user_id=OWNER, headers=None, **kwargs):
+    response = client.post(url, headers={**bearer(user_id), **(headers or {})}, **kwargs)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+# --------------------------------------------------
+# 2. SIGNING IN
+# --------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_browser_login_through_the_bot(client, web, session):
+    home_on_telegram(client, session)
+    started = client.post("/web/login/start").json()
+    code = started["code"]
+    assert started["link"] == f"https://t.me/{BOT}?start=login_{code}"
+    assert client.post("/web/login/check", json={"code": code}).json() == {"status": "waiting"}
+
+    # In the bot: /start login_<code> asks first, the button logs in
+    deps, _ = make_deps()
+    (question,) = await chat.on_command(
+        session, deps, private(OWNER), "start", [f"login_{code}"], NOW
+    )
+    assert "Log in to Pantrio on the web?" in question["text"]
+    ((label, data),) = question["buttons"]
+    assert label == "Log in on the web" and len(data.encode()) <= 64  # Telegram's limit
+    tapped = await chat.on_button(session, deps, private(OWNER), data, NOW)
+    session.commit()
+    assert tapped["answer"] == "Logged in"
+
+    done = client.post("/web/login/check", json={"code": code}).json()
+    assert (done["status"], done["name"]) == ("done", "A")
+    me = client.get("/web/me", headers={"Authorization": f"Bearer {done['token']}"})
+    assert me.json() == {"name": "A", "household": "Test home", "bot_username": BOT}
+
+    # The code works once only
+    assert client.post("/web/login/check", json={"code": code}).json() == {"status": "expired"}
+    again = await chat.on_button(session, deps, private(OWNER), data, NOW)
+    assert "used up or expired" in again["answer"]
+
+
+@pytest.mark.anyio
+async def test_strangers_cannot_approve_a_login(client, web, session):
+    home_on_telegram(client, session)
+    code = client.post("/web/login/start").json()["code"]
+    deps, _ = make_deps()
+    (answer,) = await chat.on_command(
+        session, deps, private(STRANGER), "start", [f"login_{code}"], NOW
+    )
+    assert answer["buttons"] is None
+    refused = await chat.on_button(session, deps, private(STRANGER), f"weblogin:{code}", NOW)
+    assert "Only people in a household" in refused["answer"]
+    assert client.post("/web/login/check", json={"code": code}).json() == {"status": "waiting"}
+
+
+def test_login_codes_expire(client, web, session):
+    home_on_telegram(client, session)
+    code = client.post("/web/login/start").json()["code"]
+    later = NOW + timedelta(minutes=auth.LOGIN_MINUTES)
+    with pytest.raises(Exception, match="used up or expired"):
+        auth.approve_login(session, code, OWNER, later)
+    assert client.post("/web/login/check", json={"code": "unknown"}).json() == {"status": "expired"}
+
+
+def test_browser_login_needs_the_running_bot(client, web):
+    client.app.state.bot_username = None
+    response = client.post("/web/login/start")
+    assert response.status_code == 409
+    assert "bot is not running" in response.json()["detail"]
+
+
+def test_mini_app_login(client, web, session):
+    home_on_telegram(client, session)
+    data = signed_init_data(TOKEN, OWNER, NOW - timedelta(minutes=1))
+    signed = client.post("/web/login/telegram", json={"init_data": data})
+    assert signed.status_code == 200, signed.text
+    assert signed.json()["name"] == "A"
+
+    # Genuine data from someone who is not in a household: no session
+    data = signed_init_data(TOKEN, STRANGER, NOW)
+    refused = client.post("/web/login/telegram", json={"init_data": data})
+    assert (refused.status_code, refused.json()["error"]) == (401, "sign_in")
+
+    forged = signed_init_data("999:test-wrong-token", OWNER, NOW)
+    assert client.post("/web/login/telegram", json={"init_data": forged}).status_code == 401
+
+
+def test_pages_need_a_session(client, web, session):
+    home_on_telegram(client, session)
+    for headers in ({}, {"Authorization": "Bearer nonsense"}, {"Authorization": "Basic x"}):
+        response = client.get("/web/list", headers=headers)
+        assert (response.status_code, response.json()["error"]) == (401, "sign_in")
+
+    # Someone removed from the household loses access at once
+    client.get("/web/me", headers=bearer(OWNER)).raise_for_status()
+    member = session.query(Member).filter_by(telegram_user_id=OWNER).one()
+    member.telegram_user_id = None
+    session.commit()
+    assert client.get("/web/me", headers=bearer(OWNER)).status_code == 401
+
+
+def test_web_app_needs_the_bot_token(client, monkeypatch):
+    client.app.dependency_overrides.pop(get_bot_token, None)
+    settings = Settings(_env_file=None, telegram_bot_token=None)
+    monkeypatch.setattr(web_routes, "get_settings", lambda: settings)
+    response = client.post("/web/login/start")
+    assert response.status_code == 409
+    assert "TELEGRAM_BOT_TOKEN" in response.json()["detail"]
+
+
+# --------------------------------------------------
+# 3. LIST, DASHBOARD AND OTHER HOUSEHOLDS
+# --------------------------------------------------
+
+
+def test_list_and_dashboard_show_the_plan(client, web, session):
+    hid = home_on_telegram(client, session)
+    milk_in_plan(client, hid)
+
+    shown = client.get("/web/list", headers=bearer(OWNER)).json()
+    assert shown["source"] == "plan"
+    (group,) = shown["groups"]
+    line = group["lines"][0]
+    # A week of milk is 3.5 l; the plan rounds it up to whole 1 l packs
+    assert (line["name"], line["detail"], line["quantity"]) == ("Milk", "4 l", 4)
+
+    board = client.get("/web/dashboard", headers=bearer(OWNER)).json()
+    assert board["household"] == "Test home"
+    assert len(board["weeks"]) == 8
+    (milk,) = board["pantry"]
+    assert (milk["name"], milk["stock"]) == ("Milk", "0 ml")
+
+
+def test_other_households_stay_hidden(client, web, session):
+    home_on_telegram(client, session)
+    theirs = home_on_telegram(client, session, NEIGHBOUR)
+    client.patch(f"/api/households/{theirs}", json={"name": "Neighbour home"})
+    milk_in_plan(client, theirs)
+
+    assert client.get("/web/list", headers=bearer(OWNER)).json()["groups"] == []
+    board = client.get("/web/dashboard", headers=bearer(OWNER)).json()
+    assert (board["household"], board["pantry"]) == ("Test home", [])
+
+
+def test_cart_shows_only_while_an_order_waits(client, web, session):
+    hid, _ = ready_home(client, web)
+    on_telegram(session, hid, OWNER)
+
+    # A cart reviewed but never proposed stays out of the list: the plan may change after it
+    client.post(f"/api/households/{hid}/swiggy/cart", json={}).raise_for_status()
+    shown = client.get("/web/list", headers=bearer(OWNER)).json()
+    assert (shown["source"], shown["proposals"]) == ("plan", [])
+
+    use_model(client, order_script())
+    (proposal,) = post_ok(client, "/web/messages", json={"text": "Order the milk"})["proposals"]
+
+    # Opening the page again still shows the cart and the order waiting for an OK
+    shown = client.get("/web/list", headers=bearer(OWNER)).json()
+    assert (shown["source"], shown["total_paise"]) == ("cart", 21000)
+    assert shown["proposals"] == [proposal]
+    (group,) = shown["groups"]
+    assert group["lines"][0]["quantity"] == 7
+
+    # Declined: back to the plan
+    post_ok(client, f"/web/proposals/{proposal['id']}/decline")
+    shown = client.get("/web/list", headers=bearer(OWNER)).json()
+    assert (shown["source"], shown["proposals"]) == ("plan", [])
+
+
+def test_orders_proposed_in_another_chat_show_too(client, web, session):
+    hid, _ = ready_home(client, web)
+    on_telegram(session, hid, OWNER)
+    use_model(client, order_script())
+    sent = client.post(f"/api/households/{hid}/agent/messages", json={"text": "Order it"})
+    (proposal,) = sent.json()["proposals"]
+
+    shown = client.get("/web/list", headers=bearer(OWNER)).json()
+    assert [p["id"] for p in shown["proposals"]] == [proposal["id"]]
+    # ...and only to this household
+    home_on_telegram(client, session, NEIGHBOUR)
+    assert client.get("/web/list", headers=bearer(NEIGHBOUR)).json()["proposals"] == []
+
+
+# --------------------------------------------------
+# 4. TALKING AND ORDERING
+# --------------------------------------------------
+
+
+def test_typed_message_shares_the_private_chat(client, web, session):
+    hid = home_on_telegram(client, session)
+    model = use_model(client, [say("Noted."), say("Still here.")])
+    first = post_ok(client, "/web/messages", json={"text": "We have no milk"})
+    assert (first["reply"], first["proposals"]) == ("Noted.", [])
+    assert first["list"]["source"] == "plan"
+
+    # The person's private chat with the bot (its chat id is their user id)
+    chat_row = session.query(TelegramChat).filter_by(chat_id=OWNER).one()
+    assert chat_row.household_id == hid and chat_row.conversation_id is not None
+    post_ok(client, "/web/messages", json={"text": "Hello again"})
+    assert len(model.histories[1]) > 1  # the same conversation went on
+
+
+def fake_voice(client, heard, spoken):
+    async def transcribe(audio, filename):
+        heard.append((audio, filename))
+        return "Add two litres of milk"
+
+    async def speak(text):
+        spoken.append(text)
+        return b"test mp3"
+
+    client.app.dependency_overrides[get_transcriber] = lambda: transcribe
+    client.app.dependency_overrides[optional_speaker] = lambda: speak
+
+
+def test_voice_in_voice_out(client, web, session):
+    home_on_telegram(client, session)
+    use_model(client, [say("Added milk.")])
+    heard, spoken = [], []
+    fake_voice(client, heard, spoken)
+
+    answer = post_ok(
+        client,
+        "/web/voice",
+        content=b"test audio",
+        headers={"Content-Type": "audio/ogg; codecs=opus"},
+    )
+    assert heard == [(b"test audio", "voice.ogg")]
+    assert answer["heard"] == "Add two litres of milk"
+    assert answer["reply"] == "Added milk."
+    assert spoken == ["Added milk."]
+    assert base64.b64decode(answer["audio"]) == b"test mp3"
+
+
+def test_voice_without_speaker_or_audio(client, web, session):
+    home_on_telegram(client, session)
+    use_model(client, [say("Added milk.")])
+    fake_voice(client, [], [])
+    client.app.dependency_overrides[optional_speaker] = lambda: None
+    answer = post_ok(client, "/web/voice", content=b"test audio")
+    assert answer["audio"] is None
+
+    empty = client.post("/web/voice", content=b"", headers=bearer(OWNER))
+    assert empty.status_code == 422
+
+
+def test_order_from_the_web_needs_the_confirm(client, web, session):
+    hid, _ = ready_home(client, web)
+    on_telegram(session, hid, OWNER)
+    use_model(client, order_script())
+    answer = post_ok(client, "/web/messages", json={"text": "Order the milk"})
+    (proposal,) = answer["proposals"]
+    assert "Pay with: Cash on delivery" in proposal["summary"]
+    assert "checkout" not in web["im"].names()
+
+    # Someone from another household cannot confirm it
+    home_on_telegram(client, session, NEIGHBOUR)
+    url = f"/web/proposals/{proposal['id']}/confirm"
+    assert client.post(url, headers=bearer(NEIGHBOUR)).status_code == 404
+    assert "checkout" not in web["im"].names()
+
+    placed = post_ok(client, url)
+    assert (placed["proposal_status"], placed["status"]) == ("confirmed", "placed")
+    assert placed["message"] == "Instamart order placed successfully"
+    assert client.post(url, headers=bearer(OWNER)).status_code == 409
+    assert web["im"].names().count("checkout") == 1
+
+
+def test_decline_from_the_web(client, web, session):
+    hid, _ = ready_home(client, web)
+    on_telegram(session, hid, OWNER)
+    use_model(client, order_script())
+    (proposal,) = post_ok(client, "/web/messages", json={"text": "Order it"})["proposals"]
+    declined = post_ok(client, f"/web/proposals/{proposal['id']}/decline")
+    assert declined == {"proposal_status": "declined"}
+    assert "checkout" not in web["im"].names()
+
+
+# --------------------------------------------------
+# 5. WHAT THE TUNNEL CAN REACH
+# --------------------------------------------------
+
+
+def test_admin_api_is_local_only(client, web, session):
+    hid = home_on_telegram(client, session)
+    assert client.get(f"/api/households/{hid}").status_code == 200
+    for header in ("Cf-Connecting-Ip", "X-Forwarded-For"):
+        tunnel = {header: "203.0.113.7"}  # a test address from the documentation range
+        assert client.get(f"/api/households/{hid}", headers=tunnel).status_code == 404
+        assert client.get("/docs", headers=tunnel).status_code == 404
+        assert client.get("/openapi.json", headers=tunnel).status_code == 404
+        # The web app itself is open through the tunnel
+        through = client.get("/web/me", headers={**tunnel, **bearer(OWNER)})
+        assert through.status_code == 200
+
+
+def test_built_web_app_is_served(tmp_path, monkeypatch):
+    (tmp_path / "index.html").write_text("<p>test page</p>", encoding="utf-8")
+    settings = Settings(_env_file=None, frontend_dist=str(tmp_path))
+    monkeypatch.setattr(app_module, "get_settings", lambda: settings)
+    with TestClient(app_module.create_app()) as c:
+        assert "test page" in c.get("/app/").text
+        moved = c.get("/", follow_redirects=False)
+        assert (moved.status_code, moved.headers["location"]) == (307, "/app/")

@@ -1,0 +1,191 @@
+@import "tailwindcss";
+
+/* Colours: Telegram's theme inside Telegram (it sets --tg-theme-*), our own warm light
+   and dark outside it. Chart colours follow the dataviz reference palette. */
+:root {
+  color-scheme: light;
+  --page: var(--tg-theme-secondary-bg-color, #f5f2ed);
+  --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
+  --ink: var(--tg-theme-text-color, #1d1c1a);
+  --hint: var(--tg-theme-hint-color, #6b665f);
+  --accent: var(--tg-theme-button-color, #1f7a54);
+  --on-accent: var(--tg-theme-button-text-color, #ffffff);
+  --link: var(--tg-theme-link-color, #1f7a54);
+  --danger: var(--tg-theme-destructive-text-color, #c62f30);
+  --line: color-mix(in srgb, var(--hint) 20%, transparent);
+  --tint: color-mix(in srgb, var(--accent) 9%, var(--card));
+  --series-1: #257de0;
+  --critical: #dc3c3d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: var(--tg-theme-secondary-bg-color, #111312);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #1a1d1b));
+    --ink: var(--tg-theme-text-color, #efede9);
+    --hint: var(--tg-theme-hint-color, #9d9890);
+    --accent: var(--tg-theme-button-color, #23845a);
+    --link: var(--tg-theme-link-color, #5cc99a);
+    --danger: var(--tg-theme-destructive-text-color, #eb6263);
+    --tint: color-mix(in srgb, var(--accent) 18%, var(--card));
+    --series-1: #338ced;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: var(--tg-theme-secondary-bg-color, #111312);
+  --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #1a1d1b));
+  --ink: var(--tg-theme-text-color, #efede9);
+  --hint: var(--tg-theme-hint-color, #9d9890);
+  --accent: var(--tg-theme-button-color, #23845a);
+  --link: var(--tg-theme-link-color, #5cc99a);
+  --danger: var(--tg-theme-destructive-text-color, #eb6263);
+  --tint: color-mix(in srgb, var(--accent) 18%, var(--card));
+  --series-1: #338ced;
+}
+
+@theme inline {
+  --color-page: var(--page);
+  --color-card: var(--card);
+  --color-ink: var(--ink);
+  --color-hint: var(--hint);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-link: var(--link);
+  --color-danger: var(--danger);
+  --color-line: var(--line);
+  --color-tint: var(--tint);
+  /* The assistant speaks in a book serif, the rest of the page in the system sans */
+  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------
+   The orb: the assistant's face. It breathes when idle, sends out rings while
+   listening, swirls faster while thinking and pulses while speaking.
+   -------------------------------------------------- */
+
+.orb-wrap {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+.orb {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle at 34% 28%,
+    #f2fff8 0%,
+    #9be6c0 16%,
+    #34ad78 42%,
+    #17694b 74%,
+    #0d3f2e 100%
+  );
+  box-shadow:
+    0 18px 48px -14px rgb(23 105 75 / 0.6),
+    inset 0 -10px 26px rgb(0 0 0 / 0.22);
+  animation: orb-breathe 5s ease-in-out infinite;
+}
+
+.orb::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: conic-gradient(from 0deg, transparent 0 55%, rgb(255 255 255 / 0.35), transparent 85%);
+  mix-blend-mode: soft-light;
+  animation: orb-swirl 7s linear infinite;
+}
+
+.orb[data-state="thinking"]::after {
+  animation-duration: 1.1s;
+}
+
+.orb[data-state="speaking"] {
+  animation: orb-speak 0.45s ease-in-out infinite alternate;
+}
+
+.orb-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  border: 2px solid var(--accent);
+  animation: orb-ring 1.6s ease-out infinite;
+}
+
+.orb-ring + .orb-ring {
+  animation-delay: 0.8s;
+}
+
+@keyframes orb-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.035);
+  }
+}
+
+@keyframes orb-swirl {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes orb-speak {
+  from {
+    transform: scale(0.98);
+  }
+  to {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes orb-ring {
+  from {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  to {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.rise-in {
+  animation: rise-in 0.35s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb,
+  .orb::after,
+  .orb-ring,
+  .rise-in {
+    animation: none;
+  }
+}

@@ -4,7 +4,7 @@ A private household butler. Tell it what you have at home — by message, photo,
 
 You use it through a **Telegram bot** and a **voice shopping web page** (talk, and get one finished list back — no scrolling). Both run on one Python backend.
 
-> Status: phases 1–4 of 7 — backend core, pantry maths, the Swiggy Instamart connection, the agent with first-time estimates from published Indian figures, and the Telegram bot (text, voice notes, photos, bills and kitchen videos). See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
+> Status: phases 1–5 of 7 — backend core, pantry maths, the Swiggy Instamart connection, the agent with first-time estimates from published Indian figures, the Telegram bot (text, voice notes, photos, bills and kitchen videos), and the web app (voice shopping page and spending dashboard, also inside Telegram as a Mini App). See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
 
 ## How it works
 
@@ -114,6 +114,33 @@ Setup:
 2. Send `/start` to the bot to see your Telegram id, and add it to `TELEGRAM_ADMIN_IDS`.
 3. Restart, then send `/newhousehold <name>`.
 
+## Web app
+
+A React + TypeScript page served by the backend at `/app/`, with two tabs. It is built to replace scrolling through search results: you say what you need and get one finished list on one screen.
+- **Shop**: tap the mic and say what you need, or type it.
+  - Before there is a list, the screen holds only the assistant (an animated orb), a greeting and the mic on a sound wave.
+  - With a list, the screen splits: the list on the left as item cards grouped by category (one pick per item, quantities filled in), and the assistant's answer on the right.
+  - Item names in the answer are linked to their cards. Pointing at a name lights up its card, and so does hearing it in the spoken reply. Items the last request added or changed are tagged **New** or **Updated**.
+  - The bar along the bottom holds the totals (this week against last week), the mic and **Order this list**. The sound wave follows your voice while you speak and the reply while it plays.
+  - The recording goes to the backend, which turns it into text (OpenAI, `TRANSCRIBE_MODEL`) and speaks the answer (ElevenLabs), like voice notes in the bot.
+  - A proposed order opens a review (items, total, address, payment) with **Confirm order** and **Decline**. Only Confirm places it, through the same guarded checkout. UPI orders show the payment link and an "I've paid – check" button.
+  - The page shares the conversation of your private chat with the bot.
+- **Spending**: this week against the weekly budget, spending by week (chart or table), what is left at home with days left, and recent purchases.
+
+Signing in goes through Telegram, with no passwords:
+- **Inside Telegram** (Mini App): open it with the bot's **Open Pantrio** menu button. The page sends the data Telegram signed for it, and the backend checks the signature with the bot token.
+- **In a browser**: tap **Log in with Telegram**. The bot asks "Log in to Pantrio on the web?", and tapping **Log in on the web** signs the page in.
+  - The one-time code lasts 5 minutes and works once.
+  - Only household members can approve it.
+- Sessions last 7 days. Someone removed from the household loses access at once, and a new bot token signs everyone out.
+
+Telegram needs an HTTPS address for the Mini App. On a home PC that comes from a Cloudflare quick tunnel:
+1. Install cloudflared (`winget install --id Cloudflare.cloudflared`).
+2. Start the backend, then run `.\scripts\tunnel.ps1`.
+3. Put the `https://….trycloudflare.com` address it prints in `PUBLIC_URL` in `.env`, then restart the backend. The bot sets its menu button to `PUBLIC_URL/app/`.
+
+The address changes each time the tunnel starts. The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) answers only requests from this machine or its local network, never through the tunnel. Through the tunnel only `/web` (signed-in) and `/app` are open.
+
 ## Project layout
 
 ```
@@ -129,9 +156,15 @@ backend/
     pantry/       units, headcount, usage, planner (pure maths); items, estimates, plan
     spending/     purchases and weekly spending
     swiggy/       login, MCP tools and retries, products, cart, guarded checkout, order history
+    web/          the web app's sign-in (Mini App data, codes via the bot, sessions) and views
   migrations/     Alembic migrations
   tests/          unit/, integration/, api/
   uv.lock         exact package versions for every platform
+frontend/         the web app: React + TypeScript (Vite, Tailwind, Recharts), tests with Vitest
+  src/lib/        API calls, money, recording, Telegram
+  src/components/ orb, sound wave, item cards and list board, assistant panel, bottom bar, order review, spending chart
+  src/pages/      Login, Shop, Spending
+scripts/          tunnel.ps1 (public HTTPS address for the Mini App)
 .github/          CI, security, release, Dependabot, PR template
 Dockerfile, docker-compose.yml
 ```
@@ -150,6 +183,15 @@ uv run home-butler            # http://127.0.0.1:8000/docs
 
 After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`.
 
+The web app needs Node 24:
+
+```bash
+cd frontend
+npm ci
+npm run build                 # the backend serves it at http://127.0.0.1:8000/app/
+npm run dev                   # or: live reload on http://localhost:5173/app/ (backend on 8000)
+```
+
 Or with Docker:
 
 ```bash
@@ -165,16 +207,19 @@ uv run ruff check .
 uv run ruff format --check .
 uv run alembic upgrade head && uv run alembic check
 uv run pytest
+
+cd ../frontend
+npm run lint && npm run typecheck && npm test && npm run build
 ```
 
 Install the git hooks once with `uv run pre-commit install` (from `backend/`).
 
 ## CI/CD
 
-- **CI** (`.github/workflows/ci.yml`), on every push and pull request: lock file check, lint, format, migrations up/check/down, and tests with a coverage report on Python 3.12–3.14. Then a Docker image build and a Trivy scan that fails on fixable high or critical issues.
+- **CI** (`.github/workflows/ci.yml`), on every push and pull request: lock file check, lint, format, migrations up/check/down, and tests with a coverage report on Python 3.12–3.14. The frontend job runs lint, type check, tests and the build. Then a Docker image build (the web app is built inside it) and a Trivy scan that fails on fixable high or critical issues.
 - **Security** (`.github/workflows/security.yml`), on push, pull request and every Monday: pip-audit on the locked packages, gitleaks for committed secrets, CodeQL code scanning.
 - **Release** (`.github/workflows/release.yml`), on a `vX.Y.Z` tag: builds and publishes the image to GitHub Container Registry.
-- **Dependabot** keeps Python packages (uv), Actions and the Docker base image up to date.
+- **Dependabot** keeps Python packages (uv), npm packages, Actions and the Docker base images up to date.
 
 The image runs as a non-root user, applies migrations on start, has a health check, and logs JSON lines with a request ID (`X-Request-ID`) when `APP_ENV=production`.
 
@@ -184,6 +229,6 @@ The image runs as a non-root user, applies migrations on start, has a health che
 2. ✅ Swiggy Instamart: login, search, cart, guarded checkout, payment, tracking, order history
 3. ✅ Agent with pantry and shopping tools; first-time estimates from published Indian figures
 4. ✅ Telegram bot: text, voice notes, photos, bills, kitchen videos; invites and family groups
-5. Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
+5. ✅ Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
 6. Scheduler: weekly list, low-stock alerts, spend summary
 7. Deployment on AWS
