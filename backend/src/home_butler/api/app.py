@@ -79,6 +79,7 @@ async def telegram_lifespan(app):
     bot = build_bot(settings.telegram_bot_token.get_secret_value(), deps)
     await start_bot(bot, settings.public_url)
     app.state.bot_username = bot.bot.username  # for the web app's "log in with Telegram"
+    app.state.bot = bot  # the Swiggy login callback tells the chat it started from
     try:
         yield
     finally:
@@ -107,6 +108,7 @@ def create_app(with_bot=False):
     lifespan = telegram_lifespan if with_bot else None
     app = FastAPI(title="Home Butler", version=__version__, lifespan=lifespan)
     app.state.bot_username = None
+    app.state.bot = None
 
     # --------------------------------------------------
     # 1. LOG EVERY REQUEST

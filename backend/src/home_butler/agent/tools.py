@@ -306,12 +306,20 @@ async def recent_purchases(ctx, args):
 async def swiggy_status(ctx, args):
     account = accounts.find_account(ctx["session"], ctx["household_id"])
     if account is None:
-        return {"connected": False, "next": "The household logs in to Swiggy from the app."}
-    return {
+        return {"connected": False, "next": "They tap Connect Swiggy; the app shows the button."}
+    answer = {
         "connected": True,
         "delivery_address": account.address_label,
         "address_chosen": account.address_id is not None,
     }
+    if account.address_id is None:
+        answer["next"] = "They choose the address with Connect Swiggy (/swiggy in Telegram)."
+    return answer
+
+
+async def products_to_link(ctx, args):
+    found = catalog.unlinked_names(ctx["session"], ctx["household_id"])
+    return {"products": found[:MAX_PRODUCTS], "total": len(found)}
 
 
 async def search_swiggy(ctx, args):
@@ -646,6 +654,13 @@ TOOLS = [
         "description": "Whether Swiggy Instamart is connected and where it delivers.",
         "parameters": params(),
         "run": swiggy_status,
+    },
+    {
+        "name": "products_to_link",
+        "description": "Products from past Swiggy orders not matched to a pantry item yet, "
+        "most bought first, with how many orders had them.",
+        "parameters": params(),
+        "run": products_to_link,
     },
     {
         "name": "search_swiggy",

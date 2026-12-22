@@ -10,6 +10,7 @@ from home_butler.core.clock import local_date
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.db.models import AgentConversation, AgentItem
 from home_butler.households.service import get_household
+from home_butler.swiggy.accounts import SwiggyNotConnectedError
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import (
     SwiggyAuthError,
@@ -93,6 +94,7 @@ async def take_turn(session, model, gateway, conversation, text, now):
         "conversation_id": conversation.id,
         "now": now,
         "today": today,
+        "swiggy_login_needed": False,  # set when a tool found Swiggy not logged in
     }
     system = instructions(today, household.timezone)
 
@@ -108,7 +110,7 @@ async def take_turn(session, model, gateway, conversation, text, now):
 
         if not step["calls"]:
             reply = step["text"] or (CUT_SHORT if step["cut_short"] else "")
-            return turn_result(session, conversation, reply, step["cut_short"])
+            return turn_result(session, ctx, conversation, reply, step["cut_short"])
 
         # Every call gets an output, or the model refuses the next step
         for call in step["calls"]:
@@ -116,7 +118,7 @@ async def take_turn(session, model, gateway, conversation, text, now):
             keep_item(conversation, model.tool_output_item(call, output), now)
             session.commit()
 
-    return turn_result(session, conversation, OUT_OF_STEPS, True)
+    return turn_result(session, ctx, conversation, OUT_OF_STEPS, True)
 
 
 def keep_item(conversation, item, now):
@@ -125,12 +127,14 @@ def keep_item(conversation, item, now):
     )
 
 
-def turn_result(session, conversation, reply, cut_short):
+def turn_result(session, ctx, conversation, reply, cut_short):
+    # swiggy_login_needed: the apps add a Connect Swiggy button under the reply
     return {
         "conversation": conversation,
         "reply": reply,
         "cut_short": cut_short,
         "proposals": confirmations.pending(session, conversation.id),
+        "swiggy_login_needed": ctx["swiggy_login_needed"],
     }
 
 
@@ -153,6 +157,8 @@ async def run_tool(ctx, call):
     except (NotFoundError, ValueError, SwiggyError, OAuthError, httpx2.HTTPError) as exc:
         session.rollback()
         log.info("Tool %s refused: %s", call["name"], type(exc).__name__)
+        if isinstance(exc, SwiggyAuthError | SwiggyNotConnectedError):
+            ctx["swiggy_login_needed"] = True
         return dump(tool_error(exc))
     except (KeyError, TypeError) as exc:
         # Arguments not shaped as the schema says
@@ -172,7 +178,10 @@ def tool_error(exc):
     answer = {"error": str(exc)}
     if isinstance(exc, SwiggyAuthError):
         answer["kind"] = "swiggy_login_needed"
-        answer["next"] = "Ask the household to log in to Swiggy again from the app."
+        answer["next"] = "Ask them to tap Connect Swiggy to log in again; the app shows it."
+    elif isinstance(exc, SwiggyNotConnectedError):
+        answer["kind"] = "swiggy_not_connected"
+        answer["next"] = "Ask them to tap Connect Swiggy; the app shows the button."
     elif isinstance(exc, SwiggyRateLimitError):
         answer["kind"] = "swiggy_busy"
         answer["next"] = "Swiggy asked us to slow down: try again in a little while."

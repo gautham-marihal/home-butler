@@ -181,4 +181,30 @@ describe("Shop", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Order this list" })));
     expect(send).toHaveBeenCalledWith("Order this list");
   });
+
+  it("opens the Swiggy sheet when a reply needs Swiggy", async () => {
+    const onSwiggyNeeded = vi.fn();
+    render(<Shop name="Test person" onSignedOut={vi.fn()} onSwiggyNeeded={onSwiggyNeeded} />);
+    await act(async () => undefined);
+    vi.spyOn(api, "sendText").mockResolvedValue({
+      ...turn("Swiggy is not connected yet.", EMPTY),
+      swiggy_login_needed: true,
+    });
+    await type("How can I pay?");
+    expect(onSwiggyNeeded).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends words asked for elsewhere once", async () => {
+    const send = vi.spyOn(api, "sendText").mockResolvedValue(turn("Which item is it?", EMPTY));
+    const onAsked = vi.fn();
+    const ask = { id: 1, text: "Help me match my products" };
+    const { rerender } = render(<Shop name="Test person" onSignedOut={vi.fn()} ask={ask} onAsked={onAsked} />);
+    await act(async () => undefined);
+    rerender(<Shop name="Test person" onSignedOut={vi.fn()} ask={ask} onAsked={onAsked} />);
+    await act(async () => undefined);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("Help me match my products");
+    expect(onAsked).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("You said “Help me match my products”")).toBeInTheDocument();
+  });
 });

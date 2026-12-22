@@ -7,6 +7,8 @@ import type {
   PaymentResult,
   ShoppingList,
   SignedIn,
+  SwiggyAddresses,
+  SwiggyStatus,
   Turn,
 } from "./types";
 
@@ -58,6 +60,10 @@ function post<T>(path: string, json?: object) {
   return call<T>(path, { method: "POST", body: json ? JSON.stringify(json) : undefined });
 }
 
+function put<T>(path: string, json: object) {
+  return call<T>(path, { method: "PUT", body: JSON.stringify(json) });
+}
+
 // --------------------------------------------------
 // 1. SIGNING IN
 // --------------------------------------------------
@@ -91,7 +97,17 @@ export const checkPayment = (checkoutId: number) =>
   post<PaymentResult>(`/checkouts/${checkoutId}/payment`);
 
 // --------------------------------------------------
-// 3. DASHBOARD
+// 3. CONNECTING SWIGGY
+// --------------------------------------------------
+
+export const getSwiggy = () => call<SwiggyStatus>("/swiggy");
+export const startSwiggyLogin = () => post<{ login_url: string }>("/swiggy/login");
+export const getSwiggyAddresses = () => call<SwiggyAddresses>("/swiggy/addresses");
+export const chooseSwiggyAddress = (addressId: string) =>
+  put<SwiggyStatus>("/swiggy/address", { address_id: addressId });
+
+// --------------------------------------------------
+// 4. DASHBOARD
 // --------------------------------------------------
 
 export const getDashboard = () => call<Dashboard>("/dashboard");

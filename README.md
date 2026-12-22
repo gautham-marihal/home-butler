@@ -69,13 +69,21 @@ The butler talks to Swiggy's official Instamart MCP server (`mcp.swiggy.com/im`)
 - **Retries**: reads and cart updates back off (at most 30 s), 429 waits for `Retry-After`, a refused login is refreshed once.
 - **Data kept**: ids, items, amounts and totals. No phone numbers or address text; the Swiggy user id only as a hash; tool arguments and answers are never logged.
 
-Setup: put `SWIGGY_OAUTH_REDIRECT_URI` and `TOKEN_ENCRYPTION_KEY` in `.env` (see `.env.example`), then `POST /api/households/{id}/swiggy/login` and open the returned URL. Swiggy allows `http://localhost` only for development; real users need Swiggy's approval (HTTPS redirect, and a data agreement because the agent's model provider processes data outside India).
+Connecting:
+1. Put `SWIGGY_OAUTH_REDIRECT_URI` and `TOKEN_ENCRYPTION_KEY` in `.env` (see `.env.example`), and restart.
+2. Send `/swiggy` to the bot, or tap **Connect Swiggy** at the top of the web app, then **Log in to Swiggy**. Log in on Swiggy's own page with your phone number and the OTP.
+3. Pantrio then does the rest:
+   - it brings in your recent orders (the last 15 days);
+   - it chooses your delivery address if you have one saved, and otherwise asks with a button per address;
+   - it offers to match past products to pantry items, with the agent going through them one at a time.
+
+The admin route `POST /api/households/{id}/swiggy/login` still works too. Swiggy allows `http://localhost` only for development, so until Swiggy approves the app the login finishes only in a browser on the computer that runs Pantrio (the bot and the page say so). Real users need Swiggy's approval (HTTPS redirect, and a data agreement because the agent's model provider processes data outside India).
 
 ## The agent
 
 The household talks to the agent in plain words ("we have 1 litre of milk left", "my parents are here this weekend", "order for the week, cash"). It runs in this backend on OpenAI's Responses API for now, behind a small provider-neutral interface (`agent/model.py`), so another provider is one more adapter.
 
-- **Tools, not guesses**: 17 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, cart, payment options, order status, order history). Quantities, prices and totals always come from these tools.
+- **Tools, not guesses**: 20 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, cart, payment options, order status, order history). When a tool finds Swiggy not connected or logged out, the bot and the page add a **Connect Swiggy** button under the answer. Quantities, prices and totals always come from these tools.
 - **It cannot order**: `propose_order` only records a proposal (items, total, address, payment). The app shows it with Confirm and Decline; the household's tap calls `POST /api/households/{id}/agent/proposals/{pid}/confirm`, which places the order through the guarded checkout. A proposal is decided once (a double tap orders once); a newer cart withdraws it; the agent is told the outcome at the start of its next turn.
 - **Each tool call is its own change**: committed when it works, rolled back and returned to the model as an error when it doesn't. A turn stops after 12 model calls; one turn at a time per conversation.
 - **Nothing is kept at OpenAI**: requests use `store: false`; the conversation lives in our database and is sent each turn (reasoning comes back encrypted so it can be sent back too).
@@ -95,6 +103,7 @@ The bot runs inside the backend whenever `TELEGRAM_BOT_TOKEN` is set. It uses lo
   - In a group, it answers only when mentioned or replied to, and only to members of the linked household.
   - For @mentions to reach it, turn off the bot's privacy mode in @BotFather (`/setprivacy` → Disable). Replies to the bot work either way.
 - **Text**: goes to the agent. Each chat keeps its own conversation; `/new` starts a fresh one.
+- **Swiggy**: `/swiggy` (in a private chat) gives a **Log in to Swiggy** button. After the login the bot says what it brought in and asks for the delivery address with one button per address. Later, `/swiggy` shows where orders go, with **Change address** and **Log in again**.
 - **Orders**: a proposed order comes with **Confirm order** and **Decline** buttons.
   - Only a tap places the order, through the same guarded checkout as the API.
   - UPI orders get the payment link and an "I've paid - check" button.
@@ -126,6 +135,7 @@ A React + TypeScript page served by the backend at `/app/`, with two tabs. It is
   - A proposed order opens a review (items, total, address, payment) with **Confirm order** and **Decline**. Only Confirm places it, through the same guarded checkout. UPI orders show the payment link and an "I've paid – check" button.
   - The page shares the conversation of your private chat with the bot.
 - **Spending**: this week against the weekly budget, spending by week (chart or table), what is left at home with days left, and recent purchases.
+- **Swiggy button** (top right): **Connect Swiggy**, **Choose address**, or where orders go once set. It opens a panel that logs in on Swiggy's page, notices by itself when the login is done, lets you pick the address, and offers to match past products. On a phone it shows "Swiggy" with a dot.
 
 Signing in goes through Telegram, with no passwords:
 - **Inside Telegram** (Mini App): open it with the bot's **Open Pantrio** menu button. The page sends the data Telegram signed for it, and the backend checks the signature with the bot token.

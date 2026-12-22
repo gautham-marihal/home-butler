@@ -13,15 +13,17 @@ from home_butler.households.service import household_today
 from home_butler.inputs import readings
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.pantry import items
+from home_butler.swiggy import accounts, addresses, connect
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.oauth import OAuthError
-from home_butler.swiggy.tools import SwiggyError
+from home_butler.swiggy.tools import SwiggyAuthError, SwiggyError
 from home_butler.web import auth
 
 # What the bot says and does, without Telegram itself (telegram_app.py does the sending).
 #
 # A message in is a dict: {"chat_id", "is_group", "user_id", "user_name", "text"}.
-# A reply out is a dict: {"text", "buttons"}; buttons is a list of (label, data) pairs.
+# A reply out is a dict: {"text", "buttons"}; buttons is a list of (label, data) pairs,
+# where data starting with https:// makes a link button. "stacked": True puts one per row.
 # deps is a dict: {"get_model", "get_transcriber", "get_speaker", "get_photo_reader",
 # "get_frames", "gateway", "locks", "admins", "bot_username"}.
 # A reply may also have "voice": MP3 bytes sent as a voice note with it.
@@ -34,6 +36,7 @@ ANSWER_LENGTH = 190  # and 200 in a button's pop-up answer
 HELP = (
     "Talk to me like a person: tell me what you have, what ran out, or ask for this "
     "week's list. I place an order only after you tap Confirm.\n\n"
+    "/swiggy - connect Swiggy Instamart, or change the delivery address\n"
     "/invite - a one-time link for someone in your home\n"
     "/link - use me in this family group\n"
     "/new - start a fresh chat\n"
@@ -46,10 +49,16 @@ STRANGER = (
 ADMIN_START = "Welcome! Start your household with /newhousehold <name>, e.g. /newhousehold Our home"
 CHECK_PAYMENT = "I've paid - check"
 WEB_LOGIN = "login_"  # /start login_<code> comes from the web app's login page
+CONNECT_SWIGGY = "Connect Swiggy"
+LINK_REQUEST = "Help me match the products from my Swiggy orders to my pantry items."
+BUTTON_TEXT = 60  # characters of an address shown on its button
 
 
-def reply(text, buttons=None):
-    return {"text": text, "buttons": buttons}
+def reply(text, buttons=None, stacked=False):
+    out = {"text": text, "buttons": buttons}
+    if stacked:
+        out["stacked"] = True
+    return out
 
 
 def split_text(text):
@@ -129,6 +138,12 @@ async def on_command(session, deps, msg, command, args, now):
         except ConflictError as exc:
             return [reply(str(exc))]
         return [reply("This group is linked. Mention me or reply to me to talk.")]
+
+    if command == "swiggy":
+        if msg["is_group"]:
+            # A login link posted in a group could be used by anyone there
+            return [reply("Send /swiggy to me in a private chat.")]
+        return await swiggy_command(session, deps, member, msg["chat_id"], now)
 
     if command == "new":
         chat = members.chat_for_message(session, msg["chat_id"], msg["is_group"], user_id, now)
@@ -307,7 +322,21 @@ async def agent_turn(session, deps, chat, text, now):
     for proposal in turn["proposals"]:
         if proposal.id not in shown:
             replies.append(proposal_reply(proposal))
+    if turn["swiggy_login_needed"]:
+        if chat.is_group:
+            replies.append(reply("Send /swiggy to me in a private chat to log in to Swiggy."))
+        else:
+            replies.append(reply("Swiggy needs you to log in.", [(CONNECT_SWIGGY, "swiggy:login")]))
     return replies
+
+
+async def on_agent_request(session, deps, msg, text, now):
+    # Words a button asked the agent for (after the button itself was answered)
+    chat = members.chat_for_message(session, msg["chat_id"], msg["is_group"], msg["user_id"], now)
+    if chat is None:
+        return not_for_us(msg)
+    session.commit()
+    return await agent_turn(session, deps, chat, text, now)
 
 
 def proposal_reply(proposal):
@@ -333,6 +362,12 @@ async def on_button(session, deps, msg, data, now):
             return {"answer": short(exc), "reply": reply(str(exc))}
         text = "You are logged in on the web. Go back to your browser."
         return {"answer": "Logged in", "reply": reply(text)}
+
+    if data.startswith(("swiggy:", "swaddr:")):
+        member = members.member_for_user(session, msg["user_id"])
+        if member is None or msg["is_group"]:
+            return {"answer": "Send /swiggy to me in a private chat", "reply": None}
+        return await swiggy_button(session, deps, member, msg["chat_id"], data, now)
 
     parts = data.split(":")
     if len(parts) != 3 or not parts[2].isdigit():
@@ -449,3 +484,135 @@ def decided_reply(proposal):
 
 def short(exc):
     return str(exc)[:ANSWER_LENGTH]
+
+
+def counted(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+# --------------------------------------------------
+# 4. CONNECTING SWIGGY
+# --------------------------------------------------
+# /swiggy and its buttons. The login itself happens on Swiggy's page; when it finishes,
+# the app calls swiggy_connected_replies and sends them to the chat it was started from.
+
+
+async def swiggy_command(session, deps, member, chat_id, now):
+    gateway = deps["gateway"]
+    account = accounts.find_account(session, member.household_id)
+    if account is None:
+        return [await swiggy_login_reply(session, gateway, member, chat_id, now)]
+    if not account.address_id:
+        return [await address_question(session, gateway, member.household_id, now)]
+    text = f"Swiggy is connected. Orders go to {account.address_label or 'your saved address'}."
+    buttons = [("Change address", "swiggy:addresses"), ("Log in again", "swiggy:login")]
+    return [reply(text, buttons)]
+
+
+async def swiggy_login_reply(session, gateway, member, chat_id, now):
+    try:
+        url = await accounts.start_login(
+            session, gateway, member.household_id, now=now, telegram_chat_id=chat_id
+        )
+    except NotReadyError as exc:
+        return reply(f"Swiggy is not set up yet: {exc}")
+    except (OAuthError, httpx2.HTTPError) as exc:
+        log.info("Swiggy login not started: %s", type(exc).__name__)
+        return reply("Swiggy could not be reached. Try /swiggy again in a minute.")
+
+    minutes = int(accounts.LOGIN_TIMEOUT.total_seconds() // 60)
+    text = (
+        "Tap the button and log in with your phone number and the OTP Swiggy sends. "
+        f"The button works for {minutes} minutes."
+    )
+    if connect.works_only_here(gateway):
+        text += "\n\nFor now, open it in a browser on the computer that runs Pantrio."
+    return reply(text, [("Log in to Swiggy", url)])
+
+
+async def address_question(session, gateway, household_id, now, changing=False):
+    # Saved Swiggy addresses as buttons; with only one, it is chosen by itself.
+    # changing: they asked to change it, so every address is shown even when one is chosen.
+    try:
+        found = await addresses.list_addresses(session, gateway, household_id, now=now)
+    except SwiggyAuthError:
+        return reply("Swiggy needs you to log in again.", [(CONNECT_SWIGGY, "swiggy:login")])
+    except (SwiggyError, OAuthError, httpx2.HTTPError) as exc:
+        log.info("Swiggy addresses not read: %s", type(exc).__name__)
+        return reply("Swiggy could not be reached. Try /swiggy again in a minute.")
+    return address_reply(session, household_id, found["addresses"], changing)
+
+
+def address_reply(session, household_id, found, changing=False):
+    account = accounts.find_account(session, household_id)
+    if account is not None and account.address_id and not (changing and len(found) > 1):
+        return reply(f"Orders go to {account.address_label or 'your saved address'}.")
+    if not found:
+        return reply(
+            "Your Swiggy account has no saved address. Add one in the Swiggy app, "
+            "then send /swiggy again."
+        )
+    chosen = account.address_id if account else None
+    buttons = []
+    for address in found:
+        label = connect.address_text(address)[:BUTTON_TEXT]
+        if address["id"] == chosen:
+            label = f"✓ {label}"
+        buttons.append((label, f"swaddr:{connect.address_key(address['id'])}"))
+    return reply("Where should Swiggy deliver?", buttons, stacked=True)
+
+
+def swiggy_connected_replies(session, household_id, result):
+    # After the login: what came in from Swiggy, then where it delivers
+    lines = ["Swiggy is connected."]
+    buttons = None
+    if result["imported"] is None:
+        lines.append("I could not read your recent orders just now. Ask me to import them later.")
+    elif result["imported"]:
+        orders = counted(result["imported"], "recent order", "recent orders")
+        lines.append(f"I added {orders} to your spending.")
+    if result["to_link"] == 1:
+        lines.append("1 product from your orders is not matched to a pantry item yet.")
+        buttons = [("Match it now", "swiggy:link")]
+    elif result["to_link"]:
+        lines.append(
+            f"{result['to_link']} products from your orders are not matched to pantry items yet."
+        )
+        buttons = [("Match them now", "swiggy:link")]
+    replies = [reply("\n".join(lines), buttons)]
+
+    if result["addresses"] is None:
+        replies.append(reply("Swiggy's addresses could not be read. Send /swiggy to choose one."))
+    else:
+        replies.append(address_reply(session, household_id, result["addresses"]))
+    return replies
+
+
+async def swiggy_button(session, deps, member, chat_id, data, now):
+    gateway = deps["gateway"]
+    if data == "swiggy:login":
+        login = await swiggy_login_reply(session, gateway, member, chat_id, now)
+        return {"answer": "Log in on Swiggy's page", "reply": login}
+    if data == "swiggy:addresses":
+        question = await address_question(session, gateway, member.household_id, now, True)
+        return {"answer": "Your addresses", "reply": question}
+    if data == "swiggy:link":
+        # The agent takes over; telegram_app sends its answer after this button's answer
+        return {"answer": "Let's match them", "reply": None, "agent_text": LINK_REQUEST}
+    if data.startswith("swaddr:"):
+        return await address_button(session, gateway, member, data.removeprefix("swaddr:"), now)
+    return {"answer": "This button is not used any more", "reply": None}
+
+
+async def address_button(session, gateway, member, key, now):
+    try:
+        account = await connect.choose_by_key(session, gateway, member.household_id, key, now)
+    except (NotFoundError, NotReadyError) as exc:
+        return {"answer": short(exc), "reply": reply(str(exc))}
+    except SwiggyAuthError:
+        text = "Swiggy needs you to log in again."
+        return {"answer": "Log in again", "reply": reply(text, [(CONNECT_SWIGGY, "swiggy:login")])}
+    except (SwiggyError, OAuthError, httpx2.HTTPError):
+        return {"answer": "Swiggy could not be reached; try again", "reply": None}
+    label = account.address_label or "that address"
+    return {"answer": "Saved", "reply": reply(f"Done. Swiggy orders go to {label}.")}

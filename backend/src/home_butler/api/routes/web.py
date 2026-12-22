@@ -23,6 +23,7 @@ from home_butler.db.models import Member, WebLogin
 from home_butler.households.service import household_today
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.inputs.voice import MAX_BYTES
+from home_butler.swiggy import accounts, addresses, connect
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.web import auth, service
 
@@ -96,6 +97,10 @@ class TextIn(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+class AddressIn(BaseModel):
+    address_id: str = Field(min_length=1, max_length=200)
+
+
 def signed_in(session, bot_token, user_id):
     member = session.scalar(select(Member).where(Member.telegram_user_id == user_id))
     if member is None:
@@ -167,6 +172,7 @@ def turn_out(session, member, turn, now):
         "cut_short": turn["cut_short"],
         "proposals": shown["proposals"],
         "list": shown,
+        "swiggy_login_needed": turn["swiggy_login_needed"],
     }
 
 
@@ -267,7 +273,39 @@ async def check_payment(
 
 
 # --------------------------------------------------
-# 3. DASHBOARD
+# 3. CONNECTING SWIGGY
+# --------------------------------------------------
+# The login runs on Swiggy's page; the page polls /web/swiggy until it says connected.
+# The callback brings in recent orders and chooses a single address by itself.
+
+
+@router.get("/swiggy")
+def swiggy_status(member: MemberDep, session: SessionDep, swiggy: SwiggyDep):
+    return connect.status(session, swiggy, member.household_id)
+
+
+@router.post("/swiggy/login")
+async def swiggy_login(member: MemberDep, session: SessionDep, now: NowDep, swiggy: SwiggyDep):
+    url = await accounts.start_login(session, swiggy, member.household_id, now=now)
+    return {"login_url": url}
+
+
+@router.get("/swiggy/addresses")
+async def swiggy_addresses(member: MemberDep, session: SessionDep, now: NowDep, swiggy: SwiggyDep):
+    # "line" is shown so they can choose; only the id and label are kept
+    return await addresses.list_addresses(session, swiggy, member.household_id, now=now)
+
+
+@router.put("/swiggy/address")
+async def swiggy_address(
+    body: AddressIn, member: MemberDep, session: SessionDep, now: NowDep, swiggy: SwiggyDep
+):
+    await addresses.choose_address(session, swiggy, member.household_id, body.address_id, now=now)
+    return connect.status(session, swiggy, member.household_id)
+
+
+# --------------------------------------------------
+# 4. DASHBOARD
 # --------------------------------------------------
 
 

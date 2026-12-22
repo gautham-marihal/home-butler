@@ -131,6 +131,17 @@ def test_a_state_works_once(client, swiggy):
     assert again.status_code == 400
 
 
+def test_login_survives_swiggy_failing_afterwards(client, swiggy):
+    # Orders and addresses are read after the login; Swiggy failing there keeps the login
+    hid = make_home(client)
+    swiggy["im"].handlers["get_orders"] = lambda _: SwiggyUnavailableError("test outage")
+    swiggy["im"].handlers["get_addresses"] = lambda _: SwiggyUnavailableError("test outage")
+    connect(client, swiggy, hid)
+    status = client.get(f"/api/households/{hid}/swiggy").json()
+    assert (status["connected"], status["address_id"]) == (True, None)
+    assert client.get(f"/api/households/{hid}/purchases").json() == []
+
+
 def test_swiggy_calls_need_a_login(client, swiggy):
     hid = make_home(client)
     response = client.get(f"/api/households/{hid}/swiggy/addresses")
@@ -151,7 +162,7 @@ def test_addresses_and_choice(client, swiggy):
     )
     listed = client.get(f"/api/households/{hid}/swiggy/addresses").json()
     assert [a["id"] for a in listed["addresses"]] == [ADDRESS_ID, "addr-work"]
-    assert listed["chosen_id"] is None  # more than one: the household chooses
+    assert listed["chosen_id"] == ADDRESS_ID  # the only one at login was chosen by itself
 
     unknown = client.put(f"/api/households/{hid}/swiggy/address", json={"address_id": "zz"})
     assert unknown.status_code == 404
