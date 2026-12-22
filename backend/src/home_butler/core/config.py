@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_admin_ids: str = ""
 
+    # The web app (phase 5). PUBLIC_URL is the HTTPS address the tunnel gives this PC
+    # (e.g. from scripts/tunnel.ps1); the bot's "Open Pantrio" button points there.
+    public_url: str | None = None
+    frontend_dist: str = "../frontend/dist"  # the built web app, served at /app
+
 
 @lru_cache
 def get_settings():

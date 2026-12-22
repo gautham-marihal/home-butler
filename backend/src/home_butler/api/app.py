@@ -1,12 +1,15 @@
+import ipaddress
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx2
 from fastapi import FastAPI, status
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 from home_butler import __version__
@@ -19,7 +22,7 @@ from home_butler.api.deps import (
     get_swiggy,
     get_transcriber,
 )
-from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy
+from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy, web
 from home_butler.bot.telegram_app import build_bot, start_bot, stop_bot
 from home_butler.core.config import admin_ids, get_settings
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
@@ -33,8 +36,14 @@ from home_butler.swiggy.tools import (
     SwiggyToolError,
     SwiggyUnavailableError,
 )
+from home_butler.web.auth import AuthError
 
 DEFAULT_SWIGGY_CALLBACK = "/auth/swiggy/callback"
+
+# The admin API and its docs answer only on this machine, never through the tunnel
+LOCAL_ONLY = ("/api", "/docs", "/redoc", "/openapi.json")
+# Headers a proxy or tunnel adds (cloudflared sets Cf-Connecting-Ip and X-Forwarded-For)
+PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "forwarded", "x-real-ip")
 
 log = logging.getLogger("home_butler.http")
 
@@ -68,11 +77,26 @@ async def telegram_lifespan(app):
         "bot_username": None,
     }
     bot = build_bot(settings.telegram_bot_token.get_secret_value(), deps)
-    await start_bot(bot)
+    await start_bot(bot, settings.public_url)
+    app.state.bot_username = bot.bot.username  # for the web app's "log in with Telegram"
     try:
         yield
     finally:
         await stop_bot(bot)
+
+
+def is_local(request):
+    # Straight from this machine (or its Docker network), not through a proxy or tunnel.
+    # Uvicorn always gives an IP address; only the test client has a name instead.
+    for header in PROXY_HEADERS:
+        if header in request.headers:
+            return False
+    host = request.client.host if request.client else ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "testclient"
+    return address.is_loopback or address.is_private
 
 
 def create_app(with_bot=False):
@@ -82,6 +106,7 @@ def create_app(with_bot=False):
     configure_logging(settings.log_level, json_logs=settings.app_env == "production")
     lifespan = telegram_lifespan if with_bot else None
     app = FastAPI(title="Home Butler", version=__version__, lifespan=lifespan)
+    app.state.bot_username = None
 
     # --------------------------------------------------
     # 1. LOG EVERY REQUEST
@@ -109,9 +134,21 @@ def create_app(with_bot=False):
         finally:
             request_id.reset(token)
 
+    @app.middleware("http")
+    async def admin_api_only_here(request, call_next):
+        # The admin API has no sign-in: it is for this PC only. Through the tunnel only the
+        # web app (/web, /app) and /health answer.
+        if request.url.path.startswith(LOCAL_ONLY) and not is_local(request):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        return await call_next(request)
+
     # --------------------------------------------------
     # 2. APP ERRORS AS HTTP STATUS CODES
     # --------------------------------------------------
+
+    @app.exception_handler(AuthError)
+    async def not_signed_in(request, exc):
+        return error_response(status.HTTP_401_UNAUTHORIZED, exc, "sign_in")
 
     @app.exception_handler(NotFoundError)
     async def not_found(request, exc):
@@ -189,6 +226,7 @@ def create_app(with_bot=False):
     app.include_router(health.router)
     for module in (households, items, plan, spending, swiggy, agent):
         app.include_router(module.router, prefix="/api")
+    app.include_router(web.router)
 
     # Swiggy sends the browser back to the redirect URI registered with it,
     # so the login callback lives at that URI's path
@@ -201,4 +239,14 @@ def create_app(with_bot=False):
         response_class=HTMLResponse,
         include_in_schema=False,
     )
+
+    # The built web app (npm run build in frontend/), when it is there
+    dist = Path(settings.frontend_dist)
+    if (dist / "index.html").is_file():
+        app.mount("/app", StaticFiles(directory=dist, html=True), name="app")
+
+        @app.get("/", include_in_schema=False)
+        def home():
+            return RedirectResponse("/app/")
+
     return app

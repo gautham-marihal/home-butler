@@ -36,7 +36,29 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
   - bills become purchases that restock the items they match.
 - Migration `0004`: Telegram chats, invites and photo readings.
 
+- Web app (`frontend/`, React + TypeScript), served by the backend at `/app/`:
+  - **Shop**: talk or type to the agent, and get one finished list grouped by category, with spending against last week. Voice goes through the backend (OpenAI transcription, ElevenLabs reply). Orders need Confirm; UPI orders show the payment link and a check button.
+  - **Spending**: this week against the budget, spending by week (chart or table), days left per item, and recent purchases.
+  - It opens inside Telegram as a Mini App (the bot's **Open Pantrio** menu button, `PUBLIC_URL`), or in a browser.
+- Web sign-in (`web/auth.py`, `/web/login/...`): the Mini App's signed data, checked with the bot token, or a one-time code approved in the bot (`/start login_<code>` → **Log in on the web**). 7-day sessions, checked against the household on every request. Migration `0005`: `web_login`.
+- Web API (`/web/me`, `/web/list`, `/web/messages`, `/web/voice`, `/web/proposals/{id}/confirm|decline`, `/web/checkouts/{id}/payment`, `/web/dashboard`), showing only the signed-in person's household.
+- `scripts/tunnel.ps1`: a Cloudflare quick tunnel for the Mini App's HTTPS address.
+- The Shop page redesigned to need no scrolling through results:
+  - a first screen with only the assistant (an animated orb), a greeting and the mic on a live sound wave;
+  - then one screen split into the list board (grouped item cards, 3 columns on wide screens, 2 on phones) and the assistant's answer;
+  - item names in the answer light up their cards, on pointing and while the reply is spoken;
+  - New and Updated tags on what the last request changed;
+  - a bottom bar with totals, the mic and Order this list;
+  - an order review panel that opens when an order is proposed.
+
+### Fixed
+- Web list: a reviewed Swiggy cart shows only while its order waits for an OK (an old, never-ordered cart hid the current plan); `/web/list` includes the household's pending orders.
+- Web app: automatic sign-in again inside Telegram after a session expires; no regex lookbehind (crashed Safari before 16.4); the microphone and spoken reply stop when leaving the Shop tab; a waiting UPI payment stays reachable; Confirm errors show in the review; unique card keys; payment links only over https.
+
 ### Changed
+- The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) now answers only requests from this machine or its local network; anything through a proxy or tunnel gets 404.
+- New frontend dependencies: `react`, `react-dom`, `recharts` (with `react-is`). Build and test tools: Vite, TypeScript 6.0 (typescript-eslint does not support 7 yet), Tailwind CSS, Vitest with jsdom and Testing Library, ESLint. Pinned in `frontend/package-lock.json`.
+- The Docker image builds the web app in a Node stage and serves it (`FRONTEND_DIST`). CI has a frontend job, and Dependabot watches npm.
 - New dependency: `python-telegram-bot`, which brings in `httpx`, `httpcore` and `certifi`.
 - The Docker image now installs ffmpeg, and CI installs it for the video tests.
 - Code rewritten in a simpler style (plain functions and dicts, numbered sections, few type hints); behaviour, API and database unchanged.

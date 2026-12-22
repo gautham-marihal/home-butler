@@ -254,6 +254,85 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
   - the 2 tests that run the real ffmpeg (they skip without it, and CI now installs ffmpeg);
   - the image build with ffmpeg.
 
+## 2026-12-22 · Phase 5: the web app and the Telegram Mini App
+
+**Decisions (from the household):**
+
+| Decision | Why |
+|---|---|
+| Both: a Mini App inside Telegram and the same page in a browser | One page, two ways in |
+| Voice through our backend (OpenAI transcription + ElevenLabs) | Same voice and same models as the bot; the browser's own speech services differ by phone |
+| Voice page and dashboard built together | Both need the same sign-in and data |
+| Cloudflare quick tunnel for HTTPS | Free, no account, works from a home PC |
+| Browser sign-in with a code approved in the bot | Telegram's Login Widget now needs a registered domain, and the tunnel's address changes |
+
+**Built:**
+- `web/auth.py`:
+  - **Mini App data**: checked as Telegram documents it. The key is HMAC-SHA256 of the bot token with `WebAppData`; the hash covers the sorted `key=value` lines; data older than a day is refused.
+  - **Browser codes**: stored only as SHA-256 hashes; 5 minutes; approved and used each by a single UPDATE, so a code signs in once.
+  - **Sessions**: Fernet tokens with a key derived from the bot token. The member is looked up on every request.
+- `web/service.py`:
+  - the list: the reviewed Swiggy cart when there is one, otherwise the plan;
+  - the dashboard;
+  - a chat turn that shares the private chat's conversation.
+- `api/routes/web.py`: the `/web` API. Every page shows only the signed-in person's household.
+- `api/app.py`:
+  - the admin API is closed to requests that carry proxy headers (`Cf-Connecting-Ip`, `X-Forwarded-For`, …) or come from a public address;
+  - sign-in errors are 401 with `"error": "sign_in"`;
+  - the built page is served at `/app`.
+- The bot:
+  - `/start login_<code>` asks "Log in to Pantrio on the web?" before approving;
+  - the menu button opens `PUBLIC_URL/app/`, and goes back to the normal menu without it.
+- `frontend/`:
+  - Login, Shop (mic, typed fallback, Confirm/Decline, UPI step) and Spending (chart with budget line and table view, pantry, purchases);
+  - Telegram's theme colours inside Telegram, light and dark outside;
+  - the dashboard loads separately, so the first page is 234 kB instead of 658 kB.
+- Migration `0005`: `web_login`.
+- Ops: `scripts/tunnel.ps1`, a Node build stage in the Dockerfile, a CI frontend job, and Dependabot for npm.
+
+**Redesign of the Shop page (same day, from the household's reference screenshots):** the first version stacked cards you had to scroll through. It now follows the reference's two states, in our own look (a green orb instead of a person's photo):
+- **First screen:** the orb, a greeting in a serif and the mic on a sound wave.
+- **After you talk:** the list board on the left and the assistant on the right.
+  - Item names in the answer are pills linked to their cards. The cards also light up in time with the spoken reply, estimated from where each name falls in the text.
+  - Changes are tagged New or Updated.
+  - An order review opens when the agent proposes an order.
+- On a 1440×900 screen, a 12-item list fits with no scrolling. On a phone the list scrolls inside its board, two cards to a row.
+- Swiggy gives no product photos, so cards show an icon picked from the item's name, then its category.
+- The sound wave uses the Web Audio API (the mic's level, and the reply's while it plays). No new packages.
+
+**Bug check (same day):** nine problems found by reading the phase 5 code; each has a test now.
+- **Backend:**
+  - The list showed the newest reviewed Swiggy cart even if it was never ordered, so after "add eggs" the page could keep showing an old cart. A cart now shows only while an order waits for the household's OK.
+  - Pending orders were only sent with a reply, so reopening the page lost the Review button. `/web/list` now carries them, for the whole household (from any chat).
+- **Frontend:**
+  - Inside Telegram, an expired session left the page spinning on "Signing in…", because the automatic sign-in ran only once. It now runs again when signed out (at most twice).
+  - Item names in replies were matched with a regex lookbehind. Safari before 16.4 can't run that, so older iPhones' Telegram would crash on the first reply. Rewritten without it.
+  - Leaving the Shop tab while recording left the microphone on. Leaving it while an answer was on the way still played the reply.
+  - Closing the review while a UPI payment waited hid the "I've paid – check" button. The bottom bar now offers **Finish payment**.
+  - A refused Confirm showed its reason behind the review panel; it now shows inside it.
+  - Two cart lines with the same name gave the same React key.
+  - A payment link becomes a button only when it is `https`.
+- Verified: backend 363 passed, 2 skipped (ffmpeg); frontend 27 tests, lint, type check and build pass.
+
+**Safety:**
+- A login link someone else sends can't sign in quietly: the bot asks first and says to tap only after pressing Log in yourself.
+- Approving takes a household member; strangers get no button.
+- The tunnel reaches only the sign-in and the signed-in `/web` routes. Nothing reaches the admin API, which has no sign-in.
+- No new secrets: sessions and the Mini App check use the bot token already in `.env`.
+
+**Verified:**
+- Backend:
+  - ruff and format pass;
+  - 362 tests pass (28 new);
+  - migration `0005` upgrades, checks and downgrades cleanly.
+- Frontend:
+  - lint, type check, 23 tests and the build pass (after the redesign);
+  - the pages were rendered in Edge with fake test data, light and dark, and checked by eye. One label overlap was fixed.
+- Not yet tried live:
+  - the tunnel;
+  - the Mini App inside Telegram;
+  - the microphone inside Telegram's in-app browser.
+
 ---
 
 ## Open items
@@ -272,8 +351,13 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
   - voice notes with the chosen `TRANSCRIBE_MODEL`;
   - whether `AGENT_MODEL` reads photos;
   - a group with privacy mode off.
+- **Live check of the web app**:
+  - the tunnel and `PUBLIC_URL`;
+  - the **Open Pantrio** button and the Mini App sign-in;
+  - the browser sign-in through the bot;
+  - recording in Telegram's in-app browser on Android and iPhone. If the mic is blocked there, the page says so and typing still works.
 - **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because the agent's model provider (OpenAI for now) processes household data outside India.
 
 ## Next
 
-Phase 5: the voice shopping page and dashboard (React + TypeScript), and the Telegram Mini App.
+Phase 6: the scheduler (weekly list, low-stock alerts, weekly spend summary).

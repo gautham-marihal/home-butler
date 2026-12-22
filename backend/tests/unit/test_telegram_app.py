@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from telegram import Update
+from telegram.error import TelegramError
 
 from home_butler.api import app as app_module
 from home_butler.bot import members, telegram_app
@@ -49,6 +50,9 @@ class FakeBot:
         self.sent.append(
             ("edit_message_text", {"text": text, "message_id": message_id, "markup": reply_markup})
         )
+
+    async def set_chat_menu_button(self, menu_button):
+        self.sent.append(("set_chat_menu_button", {"button": menu_button}))
 
     async def get_file(self, file_id):
         self.sent.append(("get_file", {"file_id": file_id}))
@@ -340,6 +344,29 @@ def test_app_runs_without_a_bot_token(monkeypatch):
     monkeypatch.setattr(app_module, "get_settings", lambda: settings)
     with TestClient(app_module.create_app(with_bot=True)) as client:
         assert client.get("/health").status_code == 200
+
+
+async def test_menu_button_opens_the_web_app():
+    bot = FakeBot()
+    await telegram_app.set_menu_button(bot, "https://test-tunnel.example/")
+    ((method, args),) = bot.sent
+    assert method == "set_chat_menu_button"
+    assert args["button"].type == "web_app"
+    assert args["button"].text == "Open Pantrio"
+    assert args["button"].web_app.url == "https://test-tunnel.example/app/"
+
+    # Without PUBLIC_URL the normal menu comes back
+    bot = FakeBot()
+    await telegram_app.set_menu_button(bot, None)
+    assert bot.sent[0][1]["button"].type == "default"
+
+
+async def test_menu_button_failure_does_not_stop_the_bot():
+    class RefusingBot(FakeBot):
+        async def set_chat_menu_button(self, menu_button):
+            raise TelegramError("test refusal")
+
+    await telegram_app.set_menu_button(RefusingBot(), "https://test-tunnel.example")
 
 
 def test_admin_ids_from_settings():

@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
 
+# The web page (React): built here, only its static files go into the final image.
+FROM node:24-slim AS web
+WORKDIR /web
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.14-slim AS build
 COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
@@ -18,7 +26,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH \
     APP_ENV=production \
-    DATABASE_URL=sqlite:////app/data/home_butler.db
+    DATABASE_URL=sqlite:////app/data/home_butler.db \
+    FRONTEND_DIST=/app/frontend/dist
 WORKDIR /app
 
 # Debian's security fixes reach the base image days later: install them now.
@@ -37,6 +46,7 @@ RUN apt-get update \
 COPY --from=build /opt/venv /opt/venv
 COPY backend/alembic.ini ./
 COPY backend/migrations ./migrations
+COPY --from=web /web/dist ./frontend/dist
 
 USER butler
 EXPOSE 8000
