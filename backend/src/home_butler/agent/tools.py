@@ -1,0 +1,661 @@
+import json
+from datetime import date
+from decimal import Decimal
+
+from pydantic import ValidationError
+
+from home_butler.agent import confirmations
+from home_butler.api.schemas import HouseholdUpdate
+from home_butler.core.errors import NotFoundError
+from home_butler.core.money import to_paise, to_rupees
+from home_butler.db.models import CheckoutStatus, StockEventKind
+from home_butler.households import service as households
+from home_butler.pantry import items
+from home_butler.pantry.estimates import apply_pack_answer
+from home_butler.pantry.plan import build_plan
+from home_butler.spending.service import list_purchases, weekly_spending
+from home_butler.swiggy import accounts, catalog, history
+from home_butler.swiggy import cart as cart_service
+from home_butler.swiggy import checkout as checkout_service
+
+# The agent's tools: thin wrappers over the household's own services and Swiggy.
+# The maths (plan, rates, packs) stays in plain code; the model only asks for it.
+# No tool can place an order: propose_order only records a proposal for the household's tap.
+#
+# Every tool gets ctx {"session", "gateway", "household_id", "conversation_id", "now", "today"}
+# ("today" is the household's local date) and the model's arguments, and returns a dict.
+
+MAX_WEEKS = 52
+MAX_PURCHASES = 20
+MAX_PRODUCTS = 8
+UNITS = "g, kg, ml, l, pc or dozen"
+
+
+# --------------------------------------------------
+# 1. SMALL HELPERS
+# --------------------------------------------------
+
+
+def rupees(paise):
+    if paise is None:
+        return None
+    return float(to_rupees(paise))
+
+
+def rounded(value, places=1):
+    if value is None:
+        return None
+    return round(value, places)
+
+
+def parse_day(value, ctx, what):
+    # null means today, where the household is
+    if value is None:
+        return ctx["today"]
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{what} must be a date like 2026-12-31") from exc
+
+
+def find_item(ctx, name):
+    found = items.find_item(ctx["session"], ctx["household_id"], name)
+    if found is None:
+        raise NotFoundError(
+            f"There is no item called {name!r}. Use a name from get_plan, or add_item first."
+        )
+    return found
+
+
+def dump(result):
+    # Tool output for the model: compact JSON, dates and enums as text
+    return json.dumps(result, default=str, ensure_ascii=False, separators=(",", ":"))
+
+
+# --------------------------------------------------
+# 2. HOUSEHOLD AND PANTRY TOOLS
+# --------------------------------------------------
+
+
+async def household_overview(ctx, args):
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    household = households.get_household(session, hid)
+    members = households.list_members(session, hid)
+
+    guests_or_away = []
+    for c in households.list_headcount_changes(session, hid):
+        if c.end >= ctx["today"]:
+            guests_or_away.append(
+                {"start": c.start, "end": c.end, "people_change": c.delta, "note": c.note}
+            )
+
+    return {
+        "today": ctx["today"].isoformat(),
+        "people": len(members),
+        "members": [{"age_group": m.age_group, "diet": m.diet} for m in members],
+        "order_every_days": household.order_every_days,
+        "buffer_days": household.buffer_days,
+        "weekly_budget_rupees": rupees(household.weekly_budget_paise),
+        "home_meals_per_day": household.home_meals_per_day,
+        "staple": household.staple,
+        "meals_out_per_week": household.meals_out_per_week,
+        "guests_or_away": guests_or_away,
+        "items_tracked": len(items.list_items(session, hid)),
+        "swiggy_connected": accounts.find_account(session, hid) is not None,
+    }
+
+
+async def get_plan(ctx, args):
+    statuses = build_plan(ctx["session"], ctx["household_id"], ctx["today"], args["cover_days"])
+
+    plan = []
+    for s in statuses:
+        rate = s["rate"]
+        line = s["line"]
+        plan.append(
+            {
+                "name": s["name"],
+                "category": s["category"],
+                "unit": s["unit"],
+                "stock": rounded(s["stock"]),
+                "days_left": rounded(s["days_left"]),
+                "use_per_day": rounded(rate["rate_per_person_day"], 2) if rate else None,
+                "use_is_per": "person" if s["per_person"] else "household",
+                "use_learned_from": rate["source"] if rate else None,
+                "cover_days": s["cover_days"],
+                "order_amount": rounded(line["order_amount"]) if line else None,
+                "packs": line["packs"] if line else None,
+                "awaiting_confirmation": s["awaiting_confirmation"],
+                "estimate_basis": s["estimate_basis"],
+                "photo_check_due": s["check_due"],
+                "needs_info": s["needs_info"],
+            }
+        )
+    return {"items": plan}
+
+
+async def add_item(ctx, args):
+    item = items.add_item(
+        ctx["session"],
+        ctx["household_id"],
+        name=args["name"],
+        unit=args["unit"],
+        category=args["category"],
+        per_person=args["per_person"],
+        shelf_life_days=args["shelf_life_days"],
+    )
+    return {"added": item.name, "measured_in": item.unit}
+
+
+async def record_stock(ctx, args):
+    item = find_item(ctx, args["item"])
+    day = parse_day(args["day"], ctx, "day")
+    if day > ctx["today"]:
+        raise ValueError("Stock can only be recorded for today or earlier")
+
+    kind = StockEventKind(args["kind"])
+    event = items.record_stock(
+        ctx["session"],
+        item.id,
+        kind=kind,
+        day=day,
+        amount=args["amount"],
+        unit=args["unit"],
+        source="agent",
+    )
+    return {"recorded": kind, "item": item.name, "amount": event.amount, "unit": item.unit}
+
+
+async def record_pack_lasts(ctx, args):
+    item = find_item(ctx, args["item"])
+    updated = apply_pack_answer(
+        ctx["session"],
+        item.id,
+        args["pack_amount"],
+        args["unit"],
+        args["lasts_days"],
+        on=ctx["today"],
+    )
+    return {"item": updated.name, "starting_use_from": updated.estimate_basis}
+
+
+async def add_headcount_change(ctx, args):
+    row = households.add_headcount_change(
+        ctx["session"],
+        ctx["household_id"],
+        start=parse_day(args["start"], ctx, "start"),
+        end=parse_day(args["end"], ctx, "end"),
+        delta=args["people_change"],
+        note=args["note"],
+    )
+    return {"start": row.start, "end": row.end, "people_change": row.delta, "note": row.note}
+
+
+async def update_household_settings(ctx, args):
+    # null leaves a setting as it is
+    given = {}
+    for key, value in args.items():
+        if value is not None:
+            given[key] = value
+    if not given:
+        raise ValueError("Give at least one setting to change")
+    changed = sorted(given)
+
+    # Checked by the same rules as the API's settings form
+    if "weekly_budget_rupees" in given:
+        given["weekly_budget"] = Decimal(str(given.pop("weekly_budget_rupees")))
+    try:
+        body = HouseholdUpdate.model_validate(given)
+    except ValidationError as exc:
+        problems = []
+        for e in exc.errors():
+            problems.append(f"{'.'.join(map(str, e['loc']))}: {e['msg']}")
+        raise ValueError("; ".join(problems)) from exc
+
+    changes = body.model_dump(exclude_unset=True)
+    if "weekly_budget" in changes:
+        changes["weekly_budget_paise"] = to_paise(changes.pop("weekly_budget"))
+    households.update_household(ctx["session"], ctx["household_id"], **changes)
+    return {"changed": changed}
+
+
+# --------------------------------------------------
+# 3. SPENDING TOOLS
+# --------------------------------------------------
+
+
+async def spending(ctx, args):
+    weeks = weekly_spending(
+        ctx["session"],
+        ctx["household_id"],
+        today=ctx["today"],
+        weeks=min(args["weeks"], MAX_WEEKS),
+    )
+
+    out = []
+    for w in weeks:
+        by_category = {}
+        for category, paise in w["by_category"].items():
+            by_category[category] = rupees(paise)
+        out.append(
+            {
+                "week_start": w["week_start"],
+                "total_rupees": rupees(w["total_paise"]),
+                "budget_rupees": rupees(w["budget_paise"]),
+                "over_budget": w["over_budget"],
+                "by_category_rupees": by_category,
+            }
+        )
+    return {"weeks": out}
+
+
+async def recent_purchases(ctx, args):
+    limit = max(1, min(args["limit"], MAX_PURCHASES))
+    found = list_purchases(ctx["session"], ctx["household_id"])[:limit]
+
+    purchases = []
+    for p in found:
+        lines = []
+        for line in p.lines:
+            lines.append(
+                {"name": line.description, "packs": line.packs, "price": rupees(line.price_paise)}
+            )
+        purchases.append(
+            {
+                "bought_on": p.bought_on,
+                "source": p.source,
+                "store": p.store,
+                "total_rupees": rupees(p.total_paise),
+                "lines": lines,
+            }
+        )
+    return {"purchases": purchases}
+
+
+# --------------------------------------------------
+# 4. SWIGGY TOOLS
+# --------------------------------------------------
+
+
+async def swiggy_status(ctx, args):
+    account = accounts.find_account(ctx["session"], ctx["household_id"])
+    if account is None:
+        return {"connected": False, "next": "The household logs in to Swiggy from the app."}
+    return {
+        "connected": True,
+        "delivery_address": account.address_label,
+        "address_chosen": account.address_id is not None,
+    }
+
+
+async def search_swiggy(ctx, args):
+    item = find_item(ctx, args["item"])
+    found = await catalog.search(
+        ctx["session"], ctx["gateway"], item.id, query=args["query"], now=ctx["now"]
+    )
+
+    products = []
+    for c in found[:MAX_PRODUCTS]:
+        products.append(
+            {
+                "spin_id": c["spin_id"],
+                "sku_id": c["sku_id"],
+                "name": c["name"],
+                "brand": c["brand"],
+                "size": c["size"],
+                "pack_amount": c["pack_amount"],
+                "pack_unit": c["pack_unit"],
+                "price_rupees": rupees(c["price_paise"]),
+                "in_stock": c["in_stock"],
+            }
+        )
+    return {"item": item.name, "products": products}
+
+
+async def link_swiggy_product(ctx, args):
+    item = find_item(ctx, args["item"])
+    product, restocked = catalog.link_product(
+        ctx["session"],
+        item.id,
+        name=args["name"],
+        pack_amount=args["pack_amount"],
+        pack_unit=args["pack_unit"],
+        spin_id=args["spin_id"],
+        sku_id=args["sku_id"],
+    )
+    return {"item": item.name, "product": product.name, "past_lines_now_counted": restocked}
+
+
+async def build_cart(ctx, args):
+    # Fills the real Swiggy cart and reviews it; nothing is ordered
+    lines = None
+    if args["lines"] is not None:
+        lines = []
+        for x in args["lines"]:
+            lines.append(
+                {"spin_id": x["spin_id"], "sku_id": x["sku_id"], "quantity": x["quantity"]}
+            )
+
+    review = await cart_service.build_cart(
+        ctx["session"],
+        ctx["gateway"],
+        ctx["household_id"],
+        now=ctx["now"],
+        today=ctx["today"],
+        lines=lines,
+        cover_days=args["cover_days"],
+    )
+    if review["checkout_id"] is None:
+        return {"cart": "empty", "nothing_needed": True, "not_linked": review["not_linked"]}
+
+    cart_lines = []
+    for line in review["lines"]:
+        cart_lines.append(
+            {
+                "spin_id": line["spin_id"],
+                "sku_id": line["sku_id"],
+                "name": line["name"],
+                "variant": line["variant"],
+                "quantity": line["quantity"],
+                "in_stock": line["in_stock"],
+                "price_rupees": rupees(line["price_paise"]),
+            }
+        )
+    return {
+        "checkout_id": review["checkout_id"],
+        "delivery_address": review["address_label"],
+        "lines": cart_lines,
+        "bill": review["bill"],
+        "to_pay": review["to_pay"],
+        "warnings": review["warnings"],
+        "not_linked": review["not_linked"],
+    }
+
+
+async def payment_options(ctx, args):
+    choices = await checkout_service.list_payment_choices(
+        ctx["session"], ctx["gateway"], ctx["household_id"], now=ctx["now"]
+    )
+    return {"options": [{"id": c["id"], "label": c["label"]} for c in choices]}
+
+
+async def propose_order(ctx, args):
+    # Only a proposal: the household's tap on Confirm places the order
+    proposal = await confirmations.propose(
+        ctx["session"],
+        ctx["gateway"],
+        ctx["household_id"],
+        conversation_id=ctx["conversation_id"],
+        checkout_id=args["checkout_id"],
+        payment_choice=args["payment_choice"],
+        now=ctx["now"],
+    )
+    return {
+        "proposal_id": proposal.id,
+        "summary": proposal.summary,
+        "next": "The household must tap Confirm in the app. You cannot place the order.",
+    }
+
+
+async def order_status(ctx, args):
+    checkout = checkout_service.household_checkout(
+        ctx["session"], ctx["household_id"], args["checkout_id"]
+    )
+    answer = {
+        "status": checkout.status,
+        "total_rupees": rupees(checkout.total_paise),
+        "payment_method": checkout.payment_method,
+        "swiggy_message": checkout.message,
+        "payment_link": checkout.payment_url,
+    }
+    if checkout.status == CheckoutStatus.UNKNOWN:
+        answer["next"] = checkout_service.UNCLEAR_MESSAGE
+
+    if checkout.status == CheckoutStatus.PLACED and checkout.order_ids:
+        found = await checkout_service.delivery_status(
+            ctx["session"], ctx["gateway"], ctx["household_id"], checkout.id, now=ctx["now"]
+        )
+        answer["deliveries"] = []
+        for d in found:
+            answer["deliveries"].append(
+                {"eta": d["eta_text"], "status": d["status_text"], "delivered": d["delivered"]}
+            )
+    return answer
+
+
+async def import_swiggy_orders(ctx, args):
+    summary = await history.import_orders(
+        ctx["session"], ctx["gateway"], ctx["household_id"], now=ctx["now"]
+    )
+    return {
+        "imported": summary["imported"],
+        "already_recorded": summary["already_recorded"],
+        "still_active": summary["still_active"],
+        "cancelled": summary["cancelled"],
+        "unreadable": summary["unreadable"],
+        "products_not_linked_to_items": sorted(summary["unlinked_names"]),
+    }
+
+
+# --------------------------------------------------
+# 5. TOOL SCHEMAS
+# --------------------------------------------------
+# Strict schemas, as OpenAI needs them: every property is required, optional ones may be
+# null ("not given"), and no extra keys are allowed.
+
+
+def params(**properties):
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def field(kind, description, null=False, enum=None):
+    if null:
+        schema = {"type": [kind, "null"], "description": description}
+    else:
+        schema = {"type": kind, "description": description}
+    if enum is not None:
+        schema["enum"] = enum + [None] if null else enum
+    return schema
+
+
+ITEM = field("string", "The item's name as the household calls it, or as get_plan lists it")
+DATE = "a date like 2026-12-31"
+COVER_DAYS = "Days the order should cover; null for the household's schedule"
+
+CART_LINES = field("array", "Exact cart lines; null to use the plan", null=True)
+CART_LINES["items"] = params(
+    spin_id=field("string", "From search_swiggy or an earlier cart"),
+    sku_id=field("string", "From search_swiggy or an earlier cart"),
+    quantity=field("integer", "Packs, at least 1"),
+)
+
+
+# --------------------------------------------------
+# 6. ALL TOOLS
+# --------------------------------------------------
+
+TOOLS = [
+    {
+        "name": "household_overview",
+        "description": "Who lives here, the order schedule, budget, guests or people away, and "
+        "whether Swiggy is connected. Call it first when you need the household's settings.",
+        "parameters": params(),
+        "run": household_overview,
+    },
+    {
+        "name": "get_plan",
+        "description": "Every tracked item with its stock, days left, daily use and what to "
+        "order. Amounts are in the item's unit (g, ml or pc). Items awaiting_confirmation run on "
+        "an estimate the household has not confirmed; needs_info items cannot be planned "
+        "until the household says how long a pack lasts or gives a stock reading.",
+        "parameters": params(cover_days=field("integer", COVER_DAYS, null=True)),
+        "run": get_plan,
+    },
+    {
+        "name": "add_item",
+        "description": "Start tracking a new item. Ask the household if the unit or per_person "
+        "is unclear.",
+        "parameters": params(
+            name=field("string", "Short name, e.g. Toor dal"),
+            unit=field("string", f"How it is measured: {UNITS}"),
+            category=field("string", "e.g. Dairy, Staples, Cleaning", null=True),
+            per_person=field(
+                "boolean",
+                "true when use grows with the people at home (food); false for things the "
+                "household uses as one (detergent)",
+            ),
+            shelf_life_days=field(
+                "integer", "Days it keeps once bought, for perishables; else null", null=True
+            ),
+        ),
+        "run": add_item,
+    },
+    {
+        "name": "record_stock",
+        "description": "Save what the household told you about an item: how much is left now "
+        "(reading) or how much they just added (restock).",
+        "parameters": params(
+            item=ITEM,
+            kind=field(
+                "string",
+                "reading: how much is left; restock: how much was added",
+                enum=["reading", "restock"],
+            ),
+            amount=field("number", "The amount, in `unit`"),
+            unit=field("string", f"One of {UNITS}; must match the item's kind of measure"),
+            day=field("string", f"When, as {DATE}; null for today", null=True),
+        ),
+        "run": record_stock,
+    },
+    {
+        "name": "record_pack_lasts",
+        "description": "Save the household's own answer to 'how long does a pack last you?'. It "
+        "sets the item's starting daily use; real readings replace it later.",
+        "parameters": params(
+            item=ITEM,
+            pack_amount=field("number", "Pack size, in `unit`"),
+            unit=field("string", f"One of {UNITS}"),
+            lasts_days=field("integer", "Days the pack lasts the household"),
+        ),
+        "run": record_pack_lasts,
+    },
+    {
+        "name": "add_headcount_change",
+        "description": "Guests coming or people away, so the plan buys more or less for those "
+        "days.",
+        "parameters": params(
+            start=field("string", f"First day, as {DATE}"),
+            end=field("string", f"Last day, as {DATE}"),
+            people_change=field(
+                "integer", "People more (guests, positive) or fewer (away, negative) at home"
+            ),
+            note=field("string", "Short reason, e.g. Parents visiting", null=True),
+        ),
+        "run": add_headcount_change,
+    },
+    {
+        "name": "update_household_settings",
+        "description": "Change settings the household asked to change. null leaves a setting as "
+        "it is.",
+        "parameters": params(
+            order_every_days=field("integer", "Days between orders, 1-60", null=True),
+            buffer_days=field("integer", "Extra days of stock to keep, 0-30", null=True),
+            weekly_budget_rupees=field("number", "Weekly grocery budget in rupees", null=True),
+            home_meals_per_day=field("integer", "Meals cooked at home a day, 0-6", null=True),
+            staple=field("string", "Main staple", null=True, enum=["rice", "roti", "both"]),
+            meals_out_per_week=field("integer", "Meals eaten out a week, 0-42", null=True),
+        ),
+        "run": update_household_settings,
+    },
+    {
+        "name": "spending",
+        "description": "Grocery spending per week (Monday to Sunday), newest first, against "
+        "the budget.",
+        "parameters": params(weeks=field("integer", f"How many weeks back, 1-{MAX_WEEKS}")),
+        "run": spending,
+    },
+    {
+        "name": "recent_purchases",
+        "description": "The latest purchases with their lines, newest first.",
+        "parameters": params(limit=field("integer", f"How many, 1-{MAX_PURCHASES}")),
+        "run": recent_purchases,
+    },
+    {
+        "name": "swiggy_status",
+        "description": "Whether Swiggy Instamart is connected and where it delivers.",
+        "parameters": params(),
+        "run": swiggy_status,
+    },
+    {
+        "name": "search_swiggy",
+        "description": "Search Swiggy Instamart for an item's products at the household's address.",
+        "parameters": params(
+            item=ITEM,
+            query=field("string", "Search words; null to search by the item's name", null=True),
+        ),
+        "run": search_swiggy,
+    },
+    {
+        "name": "link_swiggy_product",
+        "description": "Make a product from search_swiggy the one carts use for an item. Only "
+        "after the household picked it or agreed to your pick.",
+        "parameters": params(
+            item=ITEM,
+            name=field("string", "The product's name as search_swiggy gave it"),
+            pack_amount=field("number", "Pack size from search_swiggy"),
+            pack_unit=field("string", "Pack unit from search_swiggy"),
+            spin_id=field("string", "spin_id from search_swiggy"),
+            sku_id=field("string", "sku_id from search_swiggy"),
+        ),
+        "run": link_swiggy_product,
+    },
+    {
+        "name": "build_cart",
+        "description": "Fill the household's Swiggy cart and get the bill to review. It "
+        "replaces whatever is in their Swiggy cart. With lines null it uses the plan; with "
+        "lines it uses exactly those. Nothing is ordered.",
+        "parameters": params(
+            cover_days=field("integer", COVER_DAYS, null=True),
+            lines=CART_LINES,
+        ),
+        "run": build_cart,
+    },
+    {
+        "name": "payment_options",
+        "description": "How the household can pay for the cart now. Ask them which one, every "
+        "time.",
+        "parameters": params(),
+        "run": payment_options,
+    },
+    {
+        "name": "propose_order",
+        "description": "Ask the household to confirm the reviewed cart with the payment they "
+        "chose. It does NOT place the order: the household's tap on Confirm does.",
+        "parameters": params(
+            checkout_id=field("integer", "checkout_id from build_cart"),
+            payment_choice=field("string", "The id of the option the household chose"),
+        ),
+        "run": propose_order,
+    },
+    {
+        "name": "order_status",
+        "description": "What happened to an order attempt, and its delivery once placed.",
+        "parameters": params(checkout_id=field("integer", "checkout_id from build_cart")),
+        "run": order_status,
+    },
+    {
+        "name": "import_swiggy_orders",
+        "description": "Bring the household's recent Swiggy orders (last 15 days) into "
+        "purchases and stock.",
+        "parameters": params(),
+        "run": import_swiggy_orders,
+    },
+]
+
+TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}

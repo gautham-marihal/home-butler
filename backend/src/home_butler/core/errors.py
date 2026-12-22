@@ -1,10 +1,18 @@
+# --------------------------------------------------
+# 1. APP ERRORS (each one maps to an HTTP status code)
+# --------------------------------------------------
+
+
 class NotFoundError(LookupError):
-    """A household, member, item or record that does not exist."""
+    # A household, member, item or record that does not exist
+    pass
 
 
 class NotReadyError(ValueError):
-    """The request is valid but the household has not given us enough to answer it yet."""
+    # The request is fine, but the household has not told us enough yet
+    pass
 
 
 class ConflictError(ValueError):
-    """The request clashes with what is already stored (a duplicate name or order)."""
+    # The request clashes with what is already saved (a duplicate name or order)
+    pass

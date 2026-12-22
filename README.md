@@ -4,14 +4,14 @@ A private household butler. Tell it what you have at home — by message, photo,
 
 You use it through a **Telegram bot** and a **voice shopping web page** (talk, and get one finished list back — no scrolling). Both run on one Python backend.
 
-> Status: phases 1–2 of 7 — backend core, pantry maths and the Swiggy Instamart connection. See [Roadmap](#roadmap).
+> Status: phases 1–3 of 7 — backend core, pantry maths, the Swiggy Instamart connection and the agent (profile estimates from Indian dietary data still to come in phase 3). See [Roadmap](#roadmap), and [BUILD_LOG.md](BUILD_LOG.md) for how each phase was built: decisions, bugs found and fixed, and what was verified.
 
 ## How it works
 
 ```
 Telegram bot ─┐                   ┌─ Voice web page + dashboard
               └── Python backend ─┘
-                   • Claude agent
+                   • Agent (OpenAI for now) with pantry and shopping tools
                    • Pantry, usage and quantity maths (plain, tested code)
                    • SQLite
                    └── Swiggy Instamart MCP (official)
@@ -23,7 +23,7 @@ Telegram bot ─┐                   ┌─ Voice web page + dashboard
   1. **Readings** covering at least a week: how stock went down between photos, bills or messages (restocks counted, impossible readings skipped).
   2. **Orders** covering at least a week: repeat purchases alone. People re-buy when running low, so what was bought before the latest order was used up since the first one.
   3. **The household's own answer**: "a 5 kg bag lasts us 3 weeks", asked once per item with no history. No OK needed: it is their data.
-  4. **Confirmed estimate**: Claude's estimate from the household profile (ages, diet, home meals, rice/roti, eating out). The household confirms or corrects all estimates once; unconfirmed estimates are never ordered.
+  4. **Confirmed estimate**: the agent's estimate from the household profile (ages, diet, home meals, rice/roti, eating out). The household confirms or corrects all estimates once; unconfirmed estimates are never ordered.
 - **First-week check**: a week after setup, items still running on an answer or estimate are flagged `check_due`; one photo then gives a week of real readings, which take over.
 - **Stock today** = last reading (or last purchase) + purchases since − what the household has eaten since.
 - **Days left** = stock ÷ (rate × people at home). Items used by the whole house (oil, salt) can be set as not per person.
@@ -51,13 +51,26 @@ The butler talks to Swiggy's official Instamart MCP server (`mcp.swiggy.com/im`)
 - **Retries**: reads and cart updates back off (at most 30 s), 429 waits for `Retry-After`, a refused login is refreshed once.
 - **Data kept**: ids, items, amounts and totals. No phone numbers or address text; the Swiggy user id only as a hash; tool arguments and answers are never logged.
 
-Setup: put `SWIGGY_OAUTH_REDIRECT_URI` and `TOKEN_ENCRYPTION_KEY` in `.env` (see `.env.example`), then `POST /api/households/{id}/swiggy/login` and open the returned URL. Swiggy allows `http://localhost` only for development; real users need Swiggy's approval (HTTPS redirect, and a data agreement because Claude processes data outside India).
+Setup: put `SWIGGY_OAUTH_REDIRECT_URI` and `TOKEN_ENCRYPTION_KEY` in `.env` (see `.env.example`), then `POST /api/households/{id}/swiggy/login` and open the returned URL. Swiggy allows `http://localhost` only for development; real users need Swiggy's approval (HTTPS redirect, and a data agreement because the agent's model provider processes data outside India).
+
+## The agent
+
+The household talks to the agent in plain words ("we have 1 litre of milk left", "my parents are here this weekend", "order for the week, cash"). It runs in this backend on OpenAI's Responses API for now, behind a small provider-neutral interface (`agent/model.py`), so another provider is one more adapter.
+
+- **Tools, not guesses**: 17 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, cart, payment options, order status, order history). Quantities, prices and totals always come from these tools.
+- **It cannot order**: `propose_order` only records a proposal (items, total, address, payment). The app shows it with Confirm and Decline; the household's tap calls `POST /api/households/{id}/agent/proposals/{pid}/confirm`, which places the order through the guarded checkout. A proposal is decided once (a double tap orders once); a newer cart withdraws it; the agent is told the outcome at the start of its next turn.
+- **Each tool call is its own change**: committed when it works, rolled back and returned to the model as an error when it doesn't. A turn stops after 12 model calls; one turn at a time per conversation.
+- **Nothing is kept at OpenAI**: requests use `store: false`; the conversation lives in our database and is sent each turn (reasoning comes back encrypted so it can be sent back too).
+- **Model**: set `OPENAI_API_KEY` and `AGENT_MODEL` in `.env`. There is no default model; until both are set the agent answers 409 with what is missing.
+
+API: `POST /api/households/{id}/agent/messages` `{text, conversation_id?}` → `{conversation_id, reply, proposals}`; `GET .../agent/conversations/{cid}`; `POST .../agent/proposals/{pid}/confirm` and `/decline`.
 
 ## Project layout
 
 ```
 backend/
   src/home_butler/
+    agent/        the agent: model interface + OpenAI adapter, tools, order proposals, turn loop
     api/          FastAPI app, routes, request/response schemas
     core/         settings, errors, clock and time zones, money, logging
     db/           SQLAlchemy models and sessions (SQLite: foreign keys on, WAL)
@@ -99,7 +112,6 @@ cd backend
 uv lock --check
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy
 uv run alembic upgrade head && uv run alembic check
 uv run pytest
 ```
@@ -108,7 +120,7 @@ Install the git hooks once with `uv run pre-commit install` (from `backend/`).
 
 ## CI/CD
 
-- **CI** (`.github/workflows/ci.yml`), on every push and pull request: lock file check, lint, format, type check, migrations up/check/down, tests with an 85% coverage floor on Python 3.12–3.14. Then a Docker image build and a Trivy scan that fails on fixable high or critical issues.
+- **CI** (`.github/workflows/ci.yml`), on every push and pull request: lock file check, lint, format, migrations up/check/down, and tests with a coverage report on Python 3.12–3.14. Then a Docker image build and a Trivy scan that fails on fixable high or critical issues.
 - **Security** (`.github/workflows/security.yml`), on push, pull request and every Monday: pip-audit on the locked packages, gitleaks for committed secrets, CodeQL code scanning.
 - **Release** (`.github/workflows/release.yml`), on a `vX.Y.Z` tag: builds and publishes the image to GitHub Container Registry.
 - **Dependabot** keeps Python packages (uv), Actions and the Docker base image up to date.
@@ -119,7 +131,7 @@ The image runs as a non-root user, applies migrations on start, has a health che
 
 1. ✅ Backend core: database, pantry maths, household setup API
 2. ✅ Swiggy Instamart: login, search, cart, guarded checkout, payment, tracking, order history
-3. Claude agent with pantry and shopping tools
+3. 🔶 Agent with pantry and shopping tools (built); profile estimates from Indian dietary data (next)
 4. Telegram bot: text, photo, bill, voice note, video
 5. Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
 6. Scheduler: weekly list, low-stock alerts, spend summary

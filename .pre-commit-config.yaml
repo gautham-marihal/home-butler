@@ -24,10 +24,3 @@ repos:
         language: system
         types: [python]
         files: ^backend/
-      - id: mypy
-        name: mypy
-        entry: bash -c "cd backend && uv run --extra dev mypy"
-        language: system
-        types: [python]
-        files: ^backend/src/
-        pass_filenames: false

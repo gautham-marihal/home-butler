@@ -1,16 +1,16 @@
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
 from urllib.parse import urlsplit
 
 import httpx2
-from fastapi import FastAPI, Request, Response, status
+from fastapi import FastAPI, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.exc import IntegrityError
 
 from home_butler import __version__
-from home_butler.api.routes import health, households, items, plan, spending, swiggy
+from home_butler.agent.model import AgentBusyError, AgentUnavailableError
+from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy
 from home_butler.core.config import get_settings
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.core.logging import configure_logging, request_id
@@ -27,19 +27,24 @@ DEFAULT_SWIGGY_CALLBACK = "/auth/swiggy/callback"
 log = logging.getLogger("home_butler.http")
 
 
-def _error(code: int, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=code, content={"detail": str(exc)})
+def error_response(code, exc, error=None):
+    content = {"detail": str(exc)}
+    if error:
+        content["error"] = error
+    return JSONResponse(status_code=code, content=content)
 
 
-def create_app() -> FastAPI:
+def create_app():
     settings = get_settings()
     configure_logging(settings.log_level, json_logs=settings.app_env == "production")
     app = FastAPI(title="Home Butler", version=__version__)
 
+    # --------------------------------------------------
+    # 1. LOG EVERY REQUEST
+    # --------------------------------------------------
+
     @app.middleware("http")
-    async def log_requests(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
+    async def log_requests(request, call_next):
         rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
         token = request_id.set(rid)
         started = time.perf_counter()
@@ -60,46 +65,53 @@ def create_app() -> FastAPI:
         finally:
             request_id.reset(token)
 
+    # --------------------------------------------------
+    # 2. APP ERRORS AS HTTP STATUS CODES
+    # --------------------------------------------------
+
     @app.exception_handler(NotFoundError)
-    async def not_found(_: Request, exc: NotFoundError) -> JSONResponse:
-        return _error(status.HTTP_404_NOT_FOUND, exc)
+    async def not_found(request, exc):
+        return error_response(status.HTTP_404_NOT_FOUND, exc)
 
     @app.exception_handler(NotReadyError)
-    async def not_ready(_: Request, exc: NotReadyError) -> JSONResponse:
-        return _error(status.HTTP_409_CONFLICT, exc)
+    async def not_ready(request, exc):
+        return error_response(status.HTTP_409_CONFLICT, exc)
 
     @app.exception_handler(ConflictError)
-    async def conflict(_: Request, exc: ConflictError) -> JSONResponse:
-        return _error(status.HTTP_409_CONFLICT, exc)
+    async def conflict(request, exc):
+        return error_response(status.HTTP_409_CONFLICT, exc)
 
     @app.exception_handler(IntegrityError)
-    async def integrity(_: Request, exc: IntegrityError) -> JSONResponse:
+    async def integrity(request, exc):
         log.warning("Integrity error: %s", exc.orig)
-        return _error(status.HTTP_409_CONFLICT, ConflictError("This clashes with saved data"))
+        return error_response(status.HTTP_409_CONFLICT, "This clashes with saved data")
 
-    # Bad units and impossible values from the services (UnitError is a ValueError too).
+    # Bad units and impossible values from the services (UnitError is a ValueError too)
     @app.exception_handler(ValueError)
-    async def bad_value(_: Request, exc: ValueError) -> JSONResponse:
-        return _error(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
+    async def bad_value(request, exc):
+        return error_response(status.HTTP_422_UNPROCESSABLE_CONTENT, exc)
 
-    # Swiggy. Its messages are passed on as given; the login one tells clients to log in again.
+    # --------------------------------------------------
+    # 3. SWIGGY ERRORS (Swiggy's messages are passed on as given)
+    # --------------------------------------------------
+
     @app.exception_handler(SwiggyAuthError)
-    async def swiggy_login(_: Request, exc: SwiggyAuthError) -> JSONResponse:
-        return JSONResponse(
-            status_code=status.HTTP_409_CONFLICT,
-            content={"detail": str(exc), "error": "swiggy_login_needed"},
-        )
+    async def swiggy_login(request, exc):
+        # Tells clients to log in to Swiggy again
+        return error_response(status.HTTP_409_CONFLICT, exc, "swiggy_login_needed")
 
     @app.exception_handler(SwiggyToolError)
-    async def swiggy_refused(_: Request, exc: SwiggyToolError) -> JSONResponse:
+    async def swiggy_refused(request, exc):
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": str(exc), "error": "swiggy_refused", "report_id": exc.report_id},
         )
 
     @app.exception_handler(SwiggyRateLimitError)
-    async def swiggy_busy(_: Request, exc: SwiggyRateLimitError) -> JSONResponse:
-        headers = {"Retry-After": str(round(exc.retry_after))} if exc.retry_after else None
+    async def swiggy_busy(request, exc):
+        headers = None
+        if exc.retry_after:
+            headers = {"Retry-After": str(round(exc.retry_after))}
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"detail": str(exc), "error": "swiggy_busy"},
@@ -109,18 +121,33 @@ def create_app() -> FastAPI:
     @app.exception_handler(SwiggyUnavailableError)
     @app.exception_handler(OAuthError)
     @app.exception_handler(httpx2.HTTPError)
-    async def swiggy_down(_: Request, exc: Exception) -> JSONResponse:
+    async def swiggy_down(request, exc):
         log.warning("Swiggy unavailable: %s", exc)
-        return JSONResponse(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            content={"detail": f"Swiggy could not be reached: {exc}", "error": "swiggy_down"},
-        )
+        message = f"Swiggy could not be reached: {exc}"
+        return error_response(status.HTTP_502_BAD_GATEWAY, message, "swiggy_down")
+
+    # --------------------------------------------------
+    # 4. AGENT MODEL ERRORS (not set up is a NotReadyError: 409)
+    # --------------------------------------------------
+
+    @app.exception_handler(AgentBusyError)
+    async def agent_busy(request, exc):
+        return error_response(status.HTTP_429_TOO_MANY_REQUESTS, exc, "agent_busy")
+
+    @app.exception_handler(AgentUnavailableError)
+    async def agent_down(request, exc):
+        return error_response(status.HTTP_502_BAD_GATEWAY, exc, "agent_down")
+
+    # --------------------------------------------------
+    # 5. ROUTES
+    # --------------------------------------------------
 
     app.include_router(health.router)
-    for module in (households, items, plan, spending, swiggy):
+    for module in (households, items, plan, spending, swiggy, agent):
         app.include_router(module.router, prefix="/api")
-    # Swiggy sends the browser back to the redirect URI registered with it, so the login
-    # callback lives at that URI's path.
+
+    # Swiggy sends the browser back to the redirect URI registered with it,
+    # so the login callback lives at that URI's path
     redirect = settings.swiggy_oauth_redirect_uri
     callback_path = urlsplit(redirect).path if redirect else DEFAULT_SWIGGY_CALLBACK
     app.add_api_route(

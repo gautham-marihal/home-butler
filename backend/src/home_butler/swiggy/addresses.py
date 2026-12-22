@@ -1,49 +1,34 @@
-"""The household's Swiggy delivery address. Only its id and tag are kept, never the text."""
-
-from dataclasses import dataclass
-from datetime import datetime
-
-from sqlalchemy.orm import Session
-
 from home_butler.core.errors import NotFoundError
-from home_butler.db.models import SwiggyAccount
 from home_butler.swiggy.accounts import get_account, instamart, set_address
-from home_butler.swiggy.gateway import SwiggyGateway
+
+# The household's Swiggy delivery address. Only its id and tag are kept, never the text.
 
 MAX_PAGES = 5  # 10 addresses a page
 
 
-@dataclass(frozen=True)
-class Address:
-    id: str
-    label: str | None  # "Home", "Work"
-    line: str  # shown to the household to choose; not stored
+# --------------------------------------------------
+# 1. READ THE SAVED ADDRESSES FROM SWIGGY
+# --------------------------------------------------
 
 
-@dataclass
-class AddressList:
-    addresses: list[Address]
-    suggested_id: str | None
-    chosen_id: str | None
-
-
-def _label(raw: dict[str, object]) -> str | None:
-    label = raw.get("addressCategory") or raw.get("addressTag")
-    return str(label) if label else None
-
-
-async def _fetch(
-    session: Session, gateway: SwiggyGateway, household_id: int, now: datetime
-) -> tuple[list[Address], str | None]:
-    addresses: list[Address] = []
-    suggested: str | None = None
+async def fetch_addresses(session, gateway, household_id, now):
+    # Each address is {"id", "label" ("Home", "Work"), "line" (shown, not stored)}
+    addresses = []
+    suggested = None
     async with instamart(session, gateway, household_id, now=now) as im:
         for page in range(1, MAX_PAGES + 1):
-            data = (await im.call("get_addresses", {"page": page})).data
+            data = (await im.call("get_addresses", {"page": page}))["data"]
+
             for raw in data.get("addresses") or []:
+                label = raw.get("addressCategory") or raw.get("addressTag")
                 addresses.append(
-                    Address(str(raw["id"]), _label(raw), str(raw.get("addressLine") or ""))
+                    {
+                        "id": str(raw["id"]),
+                        "label": str(label) if label else None,
+                        "line": str(raw.get("addressLine") or ""),
+                    }
                 )
+
             if page == 1:
                 suggested = (data.get("resolution") or {}).get("defaultAddressId")
             if not (data.get("pagination") or {}).get("hasMore"):
@@ -51,24 +36,27 @@ async def _fetch(
     return addresses, suggested
 
 
-async def list_addresses(
-    session: Session, gateway: SwiggyGateway, household_id: int, *, now: datetime
-) -> AddressList:
-    """Saved Swiggy addresses. With exactly one, it is chosen (Swiggy's docs allow that)."""
+# --------------------------------------------------
+# 2. LIST AND CHOOSE
+# --------------------------------------------------
+
+
+async def list_addresses(session, gateway, household_id, now):
+    # Saved Swiggy addresses. With exactly one, it is chosen (Swiggy's docs allow that).
     account = get_account(session, household_id)
-    addresses, suggested = await _fetch(session, gateway, household_id, now)
+    addresses, suggested = await fetch_addresses(session, gateway, household_id, now)
     if len(addresses) == 1 and account.address_id is None:
         only = addresses[0]
-        set_address(session, household_id, address_id=only.id, label=only.label)
-    return AddressList(addresses, suggested, account.address_id)
+        set_address(session, household_id, address_id=only["id"], label=only["label"])
+    return {"addresses": addresses, "suggested_id": suggested, "chosen_id": account.address_id}
 
 
-async def choose_address(
-    session: Session, gateway: SwiggyGateway, household_id: int, address_id: str, *, now: datetime
-) -> SwiggyAccount:
-    """Use one of the household's saved addresses; ids are checked against Swiggy's list."""
-    addresses, _ = await _fetch(session, gateway, household_id, now)
-    chosen = next((a for a in addresses if a.id == address_id), None)
-    if chosen is None:
-        raise NotFoundError("That address is not among the household's Swiggy addresses")
-    return set_address(session, household_id, address_id=chosen.id, label=chosen.label)
+async def choose_address(session, gateway, household_id, address_id, now):
+    # Ids are checked against Swiggy's list
+    addresses, _ = await fetch_addresses(session, gateway, household_id, now)
+    for address in addresses:
+        if address["id"] == address_id:
+            return set_address(
+                session, household_id, address_id=address["id"], label=address["label"]
+            )
+    raise NotFoundError("That address is not among the household's Swiggy addresses")

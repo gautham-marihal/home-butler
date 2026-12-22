@@ -1,15 +1,7 @@
-"""Stand-ins for Swiggy's login server and Instamart MCP server, for tests only.
-
-Answers follow the output schemas in Swiggy's Builders docs. Every id, name, price and token
-below is a test input, not real Swiggy data.
-"""
-
 import base64
 import hashlib
 import json
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -17,15 +9,18 @@ import httpx2
 from cryptography.fernet import Fernet
 
 from home_butler.swiggy.gateway import SwiggyGateway
-from home_butler.swiggy.tools import ToolResult, ToolSession
+
+# Stand-ins for Swiggy's login server and Instamart MCP server, for tests only.
+# Answers follow the output schemas in Swiggy's Builders docs. Every id, name, price and token
+# below is a test input, not real Swiggy data.
 
 MCP_URL = "https://mcp.test/im"
 ISSUER = "https://mcp.test/auth"
 REDIRECT_URI = "http://localhost:8000/auth/swiggy/callback"
 ADDRESS_ID = "addr-home"
 
-# Test catalogue: spin id -> product.
-PRODUCTS: dict[str, dict[str, Any]] = {
+# Test catalogue: spin id -> product
+PRODUCTS = {
     "spin-milk-500": {
         "skuId": "sku-milk-500",
         "itemName": "Test Toned Milk",
@@ -42,43 +37,65 @@ PRODUCTS: dict[str, dict[str, Any]] = {
     },
 }
 
+PAYMENT_OPTIONS = {
+    "platforms": {
+        "mobile": {
+            "groupName": "UPI",
+            "methods": [{"id": "gpay://upi/", "displayName": "Google Pay", "kind": "intent"}],
+        },
+        "desktop": {
+            "groupName": "UPI",
+            "methods": [{"id": "PayWithQR", "displayName": "Scan QR", "kind": "qr"}],
+        },
+    },
+    "cod": {"available": True, "id": "Cash", "displayName": "Cash on delivery"},
+    "swiggyMoney": {"available": False, "id": "SwiggyPay", "displayName": "Swiggy Money"},
+    "agenticPaymentEligible": True,
+    "allMethods": [],
+    "placeOrderToolName": "checkout",
+}
 
-def fake_token(user_id: str, n: int) -> str:
-    """A token shaped like a JWT, with Swiggy's `user_id` claim."""
 
-    def part(obj: dict[str, Any]) -> str:
-        return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+# --------------------------------------------------
+# 1. FAKE LOGIN SERVER
+# --------------------------------------------------
 
-    return f"{part({'alg': 'none'})}.{part({'user_id': user_id, 'n': n})}.sig"
+
+def base64_part(obj):
+    return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
+
+
+def fake_token(user_id, n):
+    # A token shaped like a JWT, with Swiggy's user_id claim
+    return f"{base64_part({'alg': 'none'})}.{base64_part({'user_id': user_id, 'n': n})}.sig"
 
 
 class FakeLoginServer:
-    """Swiggy's OAuth endpoints: discovery, registration, PKCE code exchange, refresh, logout."""
-
-    def __init__(self) -> None:
+    # Swiggy's OAuth endpoints: discovery, registration, PKCE code exchange, refresh, logout
+    def __init__(self):
         self.user_id = "user-1"
         self.registrations = 0
         self.issued = 0
-        self.challenges: dict[str, str] = {}  # code -> PKCE challenge
-        self.refresh_tokens: set[str] = set()
+        self.challenges = {}  # code -> PKCE challenge
+        self.refresh_tokens = set()
         self.logouts = 0
         self.fail_refresh = False
 
-    def authorize(self, login_url: str) -> tuple[str, str]:
-        """What the household's browser does: log in, get sent back with a code."""
+    def authorize(self, login_url):
+        # What the household's browser does: log in, get sent back with a code
         query = parse_qs(urlsplit(login_url).query)
         code = f"code-{len(self.challenges) + 1}"
         self.challenges[code] = query["code_challenge"][0]
         return code, query["state"][0]
 
-    def _tokens(self) -> dict[str, Any]:
+    def new_tokens(self):
         self.issued += 1
         access = fake_token(self.user_id, self.issued)
         refresh = f"refresh-{self.issued}"
         self.refresh_tokens = {refresh}  # rotation: the old one stops working
         return {"access_token": access, "refresh_token": refresh, "expires_in": 432000}
 
-    def handle(self, request: httpx2.Request) -> httpx2.Response:
+    def handle(self, request):
         path = request.url.path
         if path == "/.well-known/oauth-protected-resource":
             return httpx2.Response(200, json={"authorization_servers": [ISSUER]})
@@ -98,49 +115,52 @@ class FakeLoginServer:
             assert body["redirect_uris"] == [REDIRECT_URI]
             return httpx2.Response(201, json={"client_id": "client-1"})
         if path == "/auth/token":
-            return self._token(json.loads(request.content))
+            return self.token(json.loads(request.content))
         if path == "/auth/logout":
             self.logouts += 1
             return httpx2.Response(204)
         return httpx2.Response(404)
 
-    def _token(self, body: dict[str, Any]) -> httpx2.Response:
+    def token(self, body):
         if body["grant_type"] == "authorization_code":
             challenge = self.challenges.pop(body["code"], None)
             digest = hashlib.sha256(body["code_verifier"].encode()).digest()
             expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
             if challenge != expected or body["redirect_uri"] != REDIRECT_URI:
                 return httpx2.Response(400, json={"error": "invalid_grant"})
-            return httpx2.Response(200, json=self._tokens())
+            return httpx2.Response(200, json=self.new_tokens())
+
         if self.fail_refresh or body["refresh_token"] not in self.refresh_tokens:
             return httpx2.Response(400, json={"error": "invalid_grant"})
-        return httpx2.Response(200, json=self._tokens())
+        return httpx2.Response(200, json=self.new_tokens())
 
 
-Handler = Callable[[dict[str, Any]], Any]
+# --------------------------------------------------
+# 2. FAKE INSTAMART TOOLS
+# --------------------------------------------------
 
 
 class FakeInstamart:
-    """Swiggy's Instamart tools, with a cart that keeps its state between calls."""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self.tokens: list[str] = []
-        self.cart: list[dict[str, Any]] = []
-        self.orders: list[dict[str, Any]] = []
-        self.payment_statuses: list[dict[str, Any]] = []
+    # Swiggy's Instamart tools, with a cart that keeps its state between calls.
+    # A handler returns the data, (data, message), or an exception to raise.
+    def __init__(self):
+        self.calls = []
+        self.tokens = []
+        self.cart = []
+        self.orders = []
+        self.payment_statuses = []
         self.fail_on_close = False  # closing the connection breaks, as a network drop can
         self.addresses = [
             {"id": ADDRESS_ID, "addressLine": "1 Test Street", "addressCategory": "Home"},
         ]
-        self.handlers: dict[str, Handler] = {
-            "get_addresses": self._addresses,
-            "search_products": self._search,
-            "your_go_to_items": self._search,
-            "update_cart": self._update_cart,
-            "get_cart": lambda _: self._cart(),
+        self.handlers = {
+            "get_addresses": self.list_addresses,
+            "search_products": self.search,
+            "your_go_to_items": self.search,
+            "update_cart": self.update_cart,
+            "get_cart": lambda _: self.cart_answer(),
             "get_payment_options": lambda _: PAYMENT_OPTIONS,
-            "checkout": self._checkout,
+            "checkout": self.checkout,
             "check_payment_status": lambda _: self.payment_statuses.pop(0),
             "confirm_order": lambda a: {"orderId": a["orderId"], "result": "success"},
             "get_orders": lambda _: {"orders": self.orders, "hasMore": False},
@@ -154,20 +174,20 @@ class FakeInstamart:
             },
         }
 
-    def names(self) -> list[str]:
+    def names(self):
         return [name for name, _ in self.calls]
 
-    def opener(self, token: str) -> AbstractAsyncContextManager[ToolSession]:
+    def opener(self, token):
         @asynccontextmanager
-        async def session() -> AsyncIterator[ToolSession]:
+        async def session():
             self.tokens.append(token)
-            yield _Session(self)
+            yield FakeToolSession(self)
             if self.fail_on_close:
                 raise ConnectionError("connection dropped while closing")
 
         return session()
 
-    def _addresses(self, _: dict[str, Any]) -> dict[str, Any]:
+    def list_addresses(self, args):
         return {
             "addresses": self.addresses,
             "pagination": {
@@ -185,10 +205,10 @@ class FakeInstamart:
             },
         }
 
-    def _search(self, _: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "nextOffset": "",
-            "products": [
+    def search(self, args):
+        products = []
+        for spin, p in PRODUCTS.items():
+            products.append(
                 {
                     "displayName": p["itemName"],
                     "brand": "Test Brand",
@@ -208,17 +228,16 @@ class FakeInstamart:
                         }
                     ],
                 }
-                for spin, p in PRODUCTS.items()
-            ],
-        }
+            )
+        return {"nextOffset": "", "products": products}
 
-    def _update_cart(self, args: dict[str, Any]) -> dict[str, Any]:
+    def update_cart(self, args):
         assert args["selectedAddressId"] == ADDRESS_ID
         assert args["items"], "update_cart needs at least one item"
         self.cart = [dict(item) for item in args["items"]]
-        return self._cart()
+        return self.cart_answer()
 
-    def _cart(self) -> dict[str, Any]:
+    def cart_answer(self):
         items = []
         total = 0.0
         for line in self.cart:
@@ -247,7 +266,7 @@ class FakeInstamart:
             },
         }
 
-    def _checkout(self, args: dict[str, Any]) -> Any:
+    def checkout(self, args):
         assert args["addressId"] == ADDRESS_ID
         if args.get("paymentMethod") == "UPI":
             return {
@@ -268,41 +287,27 @@ class FakeInstamart:
         )
 
 
-PAYMENT_OPTIONS: dict[str, Any] = {
-    "platforms": {
-        "mobile": {
-            "groupName": "UPI",
-            "methods": [{"id": "gpay://upi/", "displayName": "Google Pay", "kind": "intent"}],
-        },
-        "desktop": {
-            "groupName": "UPI",
-            "methods": [{"id": "PayWithQR", "displayName": "Scan QR", "kind": "qr"}],
-        },
-    },
-    "cod": {"available": True, "id": "Cash", "displayName": "Cash on delivery"},
-    "swiggyMoney": {"available": False, "id": "SwiggyPay", "displayName": "Swiggy Money"},
-    "agenticPaymentEligible": True,
-    "allMethods": [],
-    "placeOrderToolName": "checkout",
-}
+class FakeToolSession:
+    def __init__(self, fake):
+        self.fake = fake
 
-
-class _Session:
-    def __init__(self, fake: FakeInstamart) -> None:
-        self._fake = fake
-
-    async def call(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+    async def call(self, name, arguments):
         await anyio.lowlevel.checkpoint()  # a real call waits on the network: others may run
-        self._fake.calls.append((name, arguments))
-        answer = self._fake.handlers[name](arguments)
+        self.fake.calls.append((name, arguments))
+        answer = self.fake.handlers[name](arguments)
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, tuple):
-            return ToolResult(answer[0], answer[1])
-        return ToolResult(answer, None)
+            return {"data": answer[0], "message": answer[1]}
+        return {"data": answer, "message": None}
 
 
-def make_gateway(login: FakeLoginServer, instamart: FakeInstamart) -> SwiggyGateway:
+# --------------------------------------------------
+# 3. GATEWAY WITH THE FAKES
+# --------------------------------------------------
+
+
+def make_gateway(login, instamart):
     return SwiggyGateway(
         mcp_url=MCP_URL,
         redirect_uri=REDIRECT_URI,
@@ -310,3 +315,10 @@ def make_gateway(login: FakeLoginServer, instamart: FakeInstamart) -> SwiggyGate
         opener=instamart.opener,
         http_factory=lambda: httpx2.AsyncClient(transport=httpx2.MockTransport(login.handle)),
     )
+
+
+def fake_swiggy():
+    # A fake login server, fake Instamart, and a gateway that uses both
+    login = FakeLoginServer()
+    im = FakeInstamart()
+    return {"login": login, "im": im, "gateway": make_gateway(login, im)}
