@@ -401,10 +401,10 @@ def test_reply_says_when_swiggy_needs_a_login(client, web, session):
     home_on_telegram(client, session)
     use_model(client, [use([("payment_options", {})]), say("Swiggy is not connected yet.")])
     turn = post_ok(client, "/web/messages", json={"text": "How can I pay?"})
-    assert turn["swiggy_login_needed"] is True
+    assert turn["swiggy_setup_needed"] is True
 
     use_model(client, [say("Hello.")])
-    assert post_ok(client, "/web/messages", json={"text": "Hi"})["swiggy_login_needed"] is False
+    assert post_ok(client, "/web/messages", json={"text": "Hi"})["swiggy_setup_needed"] is False
 
 
 # --------------------------------------------------

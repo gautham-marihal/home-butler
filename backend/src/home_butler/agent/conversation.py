@@ -10,7 +10,7 @@ from home_butler.core.clock import local_date
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.db.models import AgentConversation, AgentItem
 from home_butler.households.service import get_household
-from home_butler.swiggy.accounts import SwiggyNotConnectedError
+from home_butler.swiggy.accounts import SwiggyNoAddressError, SwiggyNotConnectedError
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import (
     SwiggyAuthError,
@@ -94,7 +94,7 @@ async def take_turn(session, model, gateway, conversation, text, now):
         "conversation_id": conversation.id,
         "now": now,
         "today": today,
-        "swiggy_login_needed": False,  # set when a tool found Swiggy not logged in
+        "swiggy_needs": None,  # "login" or "address" when a tool found Swiggy not ready
     }
     system = instructions(today, household.timezone)
 
@@ -128,13 +128,13 @@ def keep_item(conversation, item, now):
 
 
 def turn_result(session, ctx, conversation, reply, cut_short):
-    # swiggy_login_needed: the apps add a Connect Swiggy button under the reply
+    # swiggy_needs: the apps add a Connect Swiggy or Choose address button under the reply
     return {
         "conversation": conversation,
         "reply": reply,
         "cut_short": cut_short,
         "proposals": confirmations.pending(session, conversation.id),
-        "swiggy_login_needed": ctx["swiggy_login_needed"],
+        "swiggy_needs": ctx["swiggy_needs"],
     }
 
 
@@ -158,7 +158,9 @@ async def run_tool(ctx, call):
         session.rollback()
         log.info("Tool %s refused: %s", call["name"], type(exc).__name__)
         if isinstance(exc, SwiggyAuthError | SwiggyNotConnectedError):
-            ctx["swiggy_login_needed"] = True
+            ctx["swiggy_needs"] = "login"
+        elif isinstance(exc, SwiggyNoAddressError) and ctx["swiggy_needs"] is None:
+            ctx["swiggy_needs"] = "address"
         return dump(tool_error(exc))
     except (KeyError, TypeError) as exc:
         # Arguments not shaped as the schema says
@@ -182,6 +184,9 @@ def tool_error(exc):
     elif isinstance(exc, SwiggyNotConnectedError):
         answer["kind"] = "swiggy_not_connected"
         answer["next"] = "Ask them to tap Connect Swiggy; the app shows the button."
+    elif isinstance(exc, SwiggyNoAddressError):
+        answer["kind"] = "swiggy_no_address"
+        answer["next"] = "Ask them to choose the delivery address; the app shows the buttons."
     elif isinstance(exc, SwiggyRateLimitError):
         answer["kind"] = "swiggy_busy"
         answer["next"] = "Swiggy asked us to slow down: try again in a little while."

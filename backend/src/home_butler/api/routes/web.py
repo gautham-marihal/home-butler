@@ -172,7 +172,7 @@ def turn_out(session, member, turn, now):
         "cut_short": turn["cut_short"],
         "proposals": shown["proposals"],
         "list": shown,
-        "swiggy_login_needed": turn["swiggy_login_needed"],
+        "swiggy_setup_needed": turn["swiggy_needs"] is not None,  # opens the Swiggy panel
     }
 
 

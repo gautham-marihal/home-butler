@@ -79,6 +79,33 @@ describe("SwiggySheet", () => {
     expect(onStatus).toHaveBeenCalledWith(READY);
   });
 
+  it("moves on when the only saved address was chosen by itself", async () => {
+    vi.spyOn(api, "getSwiggyAddresses").mockResolvedValue({
+      addresses: [{ id: "addr-home", label: "Home", line: "1 Test Street" }],
+      suggested_id: "addr-home",
+      chosen_id: "addr-home",
+    });
+    vi.spyOn(api, "getSwiggy").mockResolvedValue(READY);
+    const { onStatus } = open(CONNECTED);
+    await act(async () => undefined);
+    expect(onStatus).toHaveBeenCalledWith(READY);
+  });
+
+  it("swaps an unused login link before it runs out", async () => {
+    vi.useFakeTimers();
+    const start = vi
+      .spyOn(api, "startSwiggyLogin")
+      .mockResolvedValueOnce({ login_url: LOGIN_URL })
+      .mockResolvedValue({ login_url: `${LOGIN_URL}-2` });
+    open(NOT_CONNECTED);
+    await act(async () => undefined);
+    expect(screen.getByRole("link", { name: "Log in to Swiggy" })).toHaveAttribute("href", LOGIN_URL);
+
+    await act(async () => vi.advanceTimersByTimeAsync(9 * 60_000));
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("link", { name: "Log in to Swiggy" })).toHaveAttribute("href", `${LOGIN_URL}-2`);
+  });
+
   it("once connected, offers to match past products", () => {
     const { onAsk } = open(READY);
     expect(screen.getByRole("heading", { name: "Swiggy is connected" })).toBeInTheDocument();

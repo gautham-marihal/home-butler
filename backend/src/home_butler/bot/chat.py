@@ -322,11 +322,14 @@ async def agent_turn(session, deps, chat, text, now):
     for proposal in turn["proposals"]:
         if proposal.id not in shown:
             replies.append(proposal_reply(proposal))
-    if turn["swiggy_login_needed"]:
-        if chat.is_group:
-            replies.append(reply("Send /swiggy to me in a private chat to log in to Swiggy."))
-        else:
-            replies.append(reply("Swiggy needs you to log in.", [(CONNECT_SWIGGY, "swiggy:login")]))
+    needs = turn["swiggy_needs"]
+    if needs and chat.is_group:
+        replies.append(reply("Send /swiggy to me in a private chat to set up Swiggy."))
+    elif needs == "login":
+        replies.append(reply("Swiggy needs you to log in.", [(CONNECT_SWIGGY, "swiggy:login")]))
+    elif needs == "address":
+        buttons = [("Choose address", "swiggy:addresses")]
+        replies.append(reply("Choose where Swiggy delivers.", buttons))
     return replies
 
 

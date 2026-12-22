@@ -36,7 +36,7 @@ export default function Shop({
 }: {
   name: string;
   onSignedOut: () => void;
-  onSwiggyNeeded?: () => void; // a reply found Swiggy not connected: open the Swiggy sheet
+  onSwiggyNeeded?: () => void; // a reply found Swiggy not ready: open the Swiggy sheet
   ask?: { id: number; text: string } | null; // words to send for the person (a button elsewhere)
   onAsked?: () => void; // the words were taken, so they are sent once
 }) {
@@ -116,7 +116,7 @@ export default function Shop({
     }
     setSaid({ you, reply: turn.reply });
     setVoiceReply(turn.audio ?? null);
-    if (turn.swiggy_login_needed) onSwiggyNeeded?.();
+    if (turn.swiggy_setup_needed) onSwiggyNeeded?.();
     // Not when the page was left while the answer was on its way
     if (turn.audio && mounted.current) {
       speak(turn.audio, markItems(turn.reply, listNames(turn.list)), turn.reply);

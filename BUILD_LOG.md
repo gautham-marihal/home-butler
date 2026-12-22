@@ -353,6 +353,13 @@ Connecting Swiggy used to need an admin API call and an address id. Now it takes
 - **Match them now** hands over to the agent with a new tool, `products_to_link`. Telegram answers the button first, because the agent can take longer than a button may wait.
 - When a tool finds Swiggy not connected or logged out (`SwiggyNotConnectedError`, `SwiggyAuthError`), the turn says so and the bot and the page add a Connect Swiggy button.
 
+**Bug check (same day):** five problems found by reading the change; each has a test now.
+- An answer from Swiggy in a shape we did not expect, while importing orders right after the login, crashed the callback with an error page even though the login had worked. The steps after login are extras now: any failure there is logged and the login stays.
+- When the address was not chosen yet, the agent's tools failed with no button to fix it. Now the bot adds **Choose address** (and the page opens its Swiggy panel); the web reply field is now `swiggy_setup_needed`.
+- Matching past products could leave them unmatched forever: past order lines are matched by name, and the agent linked under the search result's name, which may differ. It now links under the name as the orders give it, with the ids and pack size from search.
+- Web panel: a login link left open for 10 minutes had run out; it is now swapped a minute before. With one saved address (chosen by itself) the panel still showed the address list; it now moves on.
+- Verified: backend 377 passed, 2 skipped (ffmpeg); frontend lint, type check, 36 tests and the build pass.
+
 **Limit:** Swiggy accepts `http://localhost` as the return address only during development. Until Swiggy approves the app, the login finishes only in a browser on the computer that runs Pantrio. Both the bot and the panel say this.
 
 **Verified:**

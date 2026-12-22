@@ -24,6 +24,11 @@ class SwiggyNotConnectedError(NotReadyError):
     pass
 
 
+class SwiggyNoAddressError(NotReadyError):
+    # Logged in, but the delivery address is not chosen yet
+    pass
+
+
 # --------------------------------------------------
 # 1. FIND THE HOUSEHOLD'S SWIGGY ACCOUNT
 # --------------------------------------------------
@@ -51,7 +56,7 @@ def set_address(session, household_id, address_id, label):
 
 def require_address(account):
     if not account.address_id:
-        raise NotReadyError("Choose the Swiggy delivery address first")
+        raise SwiggyNoAddressError("Choose the Swiggy delivery address first")
     return account.address_id
 
 

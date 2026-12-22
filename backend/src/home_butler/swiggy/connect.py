@@ -2,12 +2,8 @@ import hashlib
 import logging
 from urllib.parse import urlsplit
 
-import httpx2
-
 from home_butler.core.errors import NotFoundError
 from home_butler.swiggy import accounts, addresses, catalog, history
-from home_butler.swiggy.oauth import OAuthError
-from home_butler.swiggy.tools import SwiggyError
 
 # Connecting Swiggy the easy way, for the bot and the web app: one login button, then the
 # delivery address picked with buttons and recent orders brought in by themselves.
@@ -16,7 +12,6 @@ log = logging.getLogger("home_butler.swiggy")
 
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 KEY_LENGTH = 16  # address keys fit in a Telegram button (64 bytes of data at most)
-SWIGGY_FAILED = (SwiggyError, OAuthError, httpx2.HTTPError)
 
 
 # --------------------------------------------------
@@ -51,14 +46,15 @@ def status(session, gateway, household_id):
 
 async def after_login(session, gateway, household_id, now):
     # Recent orders into spending, then the saved addresses (one address is chosen by
-    # itself). Swiggy failing here does not undo the login: each part says what happened.
+    # itself). These are extras: whatever goes wrong here (Swiggy down, an answer in a shape
+    # we did not expect) is logged and the login stays. Each part says what happened.
     result = {"imported": None, "addresses": None, "chosen": None, "to_link": 0}
 
     try:
         summary = await history.import_orders(session, gateway, household_id, now=now)
         session.commit()
         result["imported"] = summary["imported"]
-    except SWIGGY_FAILED as exc:
+    except Exception as exc:
         session.rollback()
         log.warning("Orders not imported after the Swiggy login: %s", type(exc).__name__)
 
@@ -66,7 +62,7 @@ async def after_login(session, gateway, household_id, now):
         found = await addresses.list_addresses(session, gateway, household_id, now=now)
         session.commit()
         result["addresses"] = found["addresses"]
-    except SWIGGY_FAILED as exc:
+    except Exception as exc:
         session.rollback()
         log.warning("Addresses not read after the Swiggy login: %s", type(exc).__name__)
 

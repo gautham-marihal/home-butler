@@ -632,6 +632,31 @@ async def test_agent_needing_swiggy_adds_the_connect_button(client, api_swiggy, 
     ]
 
 
+async def test_agent_needing_an_address_adds_the_address_button(client, api_swiggy, session):
+    # Logged in with two saved addresses (test inputs), none chosen yet
+    script = [use([("search_swiggy", {"item": "Milk", "query": None})]), say("Choose one first.")]
+    deps, _ = make_deps(script, gateway=api_swiggy["gateway"])
+    owner = await start_home(session, deps)
+    items.add_item(session, owner.household_id, "Milk", "ml")
+    session.commit()
+    api_swiggy["im"].addresses.append(
+        {"id": "addr-work", "addressLine": "2 Test Road", "addressCategory": "Work"}
+    )
+    url = client.post(f"/api/households/{owner.household_id}/swiggy/login").json()["login_url"]
+    code, state = api_swiggy["login"].authorize(url)
+    client.get("/auth/swiggy/callback", params={"code": code, "state": state})
+
+    replies = await chat.on_text(session, deps, private(ADMIN, "Find milk"), NOW)
+    assert replies[-1] == chat.reply(
+        "Choose where Swiggy delivers.", [("Choose address", "swiggy:addresses")]
+    )
+    tapped = await chat.on_button(session, deps, private(ADMIN), "swiggy:addresses", NOW)
+    assert [label for label, _ in tapped["reply"]["buttons"]] == [
+        "Home · 1 Test Street",
+        "Work · 2 Test Road",
+    ]
+
+
 def test_connected_message_when_swiggy_answers_partly(session):
     result = {"imported": None, "addresses": None, "chosen": None, "to_link": 3}
     first, second = chat.swiggy_connected_replies(session, 1, result)

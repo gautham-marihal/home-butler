@@ -142,6 +142,15 @@ def test_login_survives_swiggy_failing_afterwards(client, swiggy):
     assert client.get(f"/api/households/{hid}/purchases").json() == []
 
 
+def test_login_survives_an_unusable_answer_afterwards(client, swiggy):
+    # An order we cannot record (here: a broken answer, a test input) must not turn the
+    # finished login into an error page
+    hid = make_home(client)
+    swiggy["im"].handlers["get_orders"] = lambda _: {"orders": "not a list", "hasMore": False}
+    connect(client, swiggy, hid)
+    assert client.get(f"/api/households/{hid}/swiggy").json()["connected"] is True
+
+
 def test_swiggy_calls_need_a_login(client, swiggy):
     hid = make_home(client)
     response = client.get(f"/api/households/{hid}/swiggy/addresses")

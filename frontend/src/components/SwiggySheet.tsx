@@ -28,6 +28,7 @@ export default function SwiggySheet({
   onSignedOut: () => void;
 }) {
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
+  const [loginMadeAt, setLoginMadeAt] = useState(0);
   const [waitingSince, setWaitingSince] = useState<number | null>(null);
   const [loginBefore, setLoginBefore] = useState<string | null>(null);
   const [relogin, setRelogin] = useState(false);
@@ -59,18 +60,30 @@ export default function SwiggySheet({
     if (step !== "login" || loginUrl) return;
     let live = true;
     startSwiggyLogin()
-      .then((started) => live && setLoginUrl(started.login_url))
+      .then((started) => {
+        if (!live) return;
+        setLoginUrl(started.login_url);
+        setLoginMadeAt(Date.now());
+      })
       .catch((e: unknown) => live && setError(explain(e, onSignedOut)));
     return () => {
       live = false;
     };
   }, [step, loginUrl, tries, onSignedOut]);
 
+  // A link left unused runs out after LOGIN_MINUTES: swap it for a fresh one a minute before
+  useEffect(() => {
+    if (!loginUrl || waitingSince !== null) return;
+    const left = loginMadeAt + (LOGIN_MINUTES - 1) * 60_000 - Date.now();
+    const timer = window.setTimeout(() => setLoginUrl(null), Math.max(left, 0));
+    return () => window.clearTimeout(timer);
+  }, [loginUrl, loginMadeAt, waitingSince]);
+
   // While they log in on Swiggy's page: ask every few seconds whether it has finished
   useEffect(() => {
     if (waitingSince === null) return;
     const timer = window.setInterval(() => {
-      if (Date.now() - waitingSince > LOGIN_MINUTES * 60_000) {
+      if (Date.now() - loginMadeAt > LOGIN_MINUTES * 60_000) {
         setWaitingSince(null);
         setLoginUrl(null);
         setError("That login link ran out. Try again.");
@@ -82,13 +95,14 @@ export default function SwiggySheet({
             setWaitingSince(null);
             setRelogin(false);
             setLoginUrl(null);
+            setError("");
             onStatus(now);
           }
         })
         .catch((e: unknown) => setError(explain(e, onSignedOut)));
     }, POLL_MS);
     return () => window.clearInterval(timer);
-  }, [waitingSince, loginBefore, onStatus, onSignedOut]);
+  }, [waitingSince, loginMadeAt, loginBefore, onStatus, onSignedOut]);
 
   // The saved addresses, when one is to be chosen
   useEffect(() => {
@@ -99,12 +113,14 @@ export default function SwiggySheet({
         if (!live) return;
         setAddresses(found);
         setPicked(found.chosen_id ?? found.suggested_id ?? found.addresses[0]?.id ?? null);
+        // With one saved address the backend chose it: show the connected view
+        if (found.chosen_id && !changing) return getSwiggy().then((now) => live && onStatus(now));
       })
       .catch((e: unknown) => live && setError(explain(e, onSignedOut)));
     return () => {
       live = false;
     };
-  }, [step, addresses, tries, onSignedOut]);
+  }, [step, addresses, tries, changing, onStatus, onSignedOut]);
 
   function onLoginClick(event: MouseEvent<HTMLAnchorElement>) {
     if (!loginUrl) return;

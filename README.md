@@ -83,7 +83,7 @@ The admin route `POST /api/households/{id}/swiggy/login` still works too. Swiggy
 
 The household talks to the agent in plain words ("we have 1 litre of milk left", "my parents are here this weekend", "order for the week, cash"). It runs in this backend on OpenAI's Responses API for now, behind a small provider-neutral interface (`agent/model.py`), so another provider is one more adapter.
 
-- **Tools, not guesses**: 20 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, cart, payment options, order status, order history). When a tool finds Swiggy not connected or logged out, the bot and the page add a **Connect Swiggy** button under the answer. Quantities, prices and totals always come from these tools.
+- **Tools, not guesses**: 20 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, cart, payment options, order status, order history). When a tool finds Swiggy not connected, logged out or without a delivery address, the bot adds a **Connect Swiggy** or **Choose address** button under the answer, and the page opens its Swiggy panel. Quantities, prices and totals always come from these tools.
 - **It cannot order**: `propose_order` only records a proposal (items, total, address, payment). The app shows it with Confirm and Decline; the household's tap calls `POST /api/households/{id}/agent/proposals/{pid}/confirm`, which places the order through the guarded checkout. A proposal is decided once (a double tap orders once); a newer cart withdraws it; the agent is told the outcome at the start of its next turn.
 - **Each tool call is its own change**: committed when it works, rolled back and returned to the model as an error when it doesn't. A turn stops after 12 model calls; one turn at a time per conversation.
 - **Nothing is kept at OpenAI**: requests use `store: false`; the conversation lives in our database and is sent each turn (reasoning comes back encrypted so it can be sent back too).
@@ -144,7 +144,7 @@ Signing in goes through Telegram, with no passwords:
   - Only household members can approve it.
 - Sessions last 7 days. Someone removed from the household loses access at once, and a new bot token signs everyone out.
 
-Telegram needs an HTTPS address for the Mini App. On a home PC that comes from a Cloudflare quick tunnel:
+Telegram needs an HTTPS address for the Mini App. On a home PC that comes from a Cloudflare quick tunnel. Step-by-step guide, with fixes for common problems: [docs/tunnel.md](docs/tunnel.md).
 1. Install cloudflared (`winget install --id Cloudflare.cloudflared`).
 2. Start the backend, then run `.\scripts\tunnel.ps1`.
 3. Put the `https://….trycloudflare.com` address it prints in `PUBLIC_URL` in `.env`, then restart the backend. The bot sets its menu button to `PUBLIC_URL/app/`.

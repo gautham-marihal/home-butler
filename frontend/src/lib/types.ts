@@ -29,7 +29,7 @@ export type Turn = {
   list: ShoppingList;
   heard?: string; // voice only: what was heard
   audio?: string | null; // voice only: the spoken reply as base64 MP3
-  swiggy_login_needed?: boolean; // a tool found Swiggy not connected or logged out
+  swiggy_setup_needed?: boolean; // a tool found Swiggy logged out or without an address
 };
 
 export type OrderResult = {

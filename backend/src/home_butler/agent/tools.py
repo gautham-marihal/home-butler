@@ -677,7 +677,11 @@ TOOLS = [
         "after the household picked it or agreed to your pick.",
         "parameters": params(
             item=ITEM,
-            name=field("string", "The product's name as search_swiggy gave it"),
+            name=field(
+                "string",
+                "The product's name: exactly as products_to_link lists it when matching past "
+                "orders, otherwise as search_swiggy gave it",
+            ),
             pack_amount=field("number", "Pack size from search_swiggy"),
             pack_unit=field("string", "Pack unit from search_swiggy"),
             spin_id=field("string", "spin_id from search_swiggy"),

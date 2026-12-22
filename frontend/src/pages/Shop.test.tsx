@@ -188,7 +188,7 @@ describe("Shop", () => {
     await act(async () => undefined);
     vi.spyOn(api, "sendText").mockResolvedValue({
       ...turn("Swiggy is not connected yet.", EMPTY),
-      swiggy_login_needed: true,
+      swiggy_setup_needed: true,
     });
     await type("How can I pay?");
     expect(onSwiggyNeeded).toHaveBeenCalledTimes(1);

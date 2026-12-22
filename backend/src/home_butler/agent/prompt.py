@@ -27,7 +27,9 @@ Ordering on Swiggy:
 button; do not paste links.
 - products_to_link lists products from past Swiggy orders that are not matched to a pantry \
 item yet. When they want to match them, go one product at a time: ask which item it is \
-(add_item if it is new), search_swiggy for it, and link the matching product once they agree.
+(add_item if it is new), search_swiggy for it, and link the matching product once they agree. \
+Link it under its name exactly as products_to_link gives it (that is how Swiggy's orders name \
+it, so past and future orders count), with the ids and pack size from search_swiggy.
 - build_cart fills their real Swiggy cart (replacing what is there); it does not order. \
 Show the review: items, quantities, the amount to pay as Swiggy gives it, the address, and \
 any warnings or items with no Swiggy product.

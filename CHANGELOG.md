@@ -55,7 +55,7 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
   - `/swiggy` in the bot and a **Connect Swiggy** button in the web app (`/web/swiggy`, `/web/swiggy/login`, `/web/swiggy/addresses`, `/web/swiggy/address`);
   - after the login, recent orders are imported, a single saved address is chosen, and the bot asks for the address with buttons (`swiggy/connect.py`);
   - a **Match them now** button hands the unmatched products to the agent, which has a new tool `products_to_link`;
-  - a **Connect Swiggy** button under any answer whose tool found Swiggy not connected or logged out;
+  - a **Connect Swiggy** (or **Choose address**) button under any answer whose tool found Swiggy not connected, logged out or without an address;
   - both say when the login works only on the computer that runs Pantrio (a `localhost` redirect).
 - Migration `0006`: `swiggy_login.telegram_chat_id`, the chat to tell when a login finishes.
 
