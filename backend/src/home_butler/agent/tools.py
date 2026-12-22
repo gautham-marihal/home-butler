@@ -10,8 +10,8 @@ from home_butler.core.errors import NotFoundError
 from home_butler.core.money import to_paise, to_rupees
 from home_butler.db.models import CheckoutStatus, StockEventKind
 from home_butler.households import service as households
-from home_butler.pantry import items
-from home_butler.pantry.estimates import apply_pack_answer
+from home_butler.pantry import items, profile
+from home_butler.pantry.estimates import apply_pack_answer, confirm_estimates
 from home_butler.pantry.plan import build_plan
 from home_butler.spending.service import list_purchases, weekly_spending
 from home_butler.swiggy import accounts, catalog, history
@@ -178,6 +178,31 @@ async def record_pack_lasts(ctx, args):
         on=ctx["today"],
     )
     return {"item": updated.name, "starting_use_from": updated.estimate_basis}
+
+
+async def estimate_from_profile(ctx, args):
+    # The model only says which food group each item is; the amounts come from the sources
+    picks = []
+    for pick in args["items"]:
+        item = find_item(ctx, pick["item"])
+        picks.append({"item_id": item.id, "food_group": pick["food_group"]})
+    result = profile.estimate_from_profile(
+        ctx["session"], ctx["household_id"], picks, on=ctx["today"]
+    )
+    result["next"] = (
+        "Show each estimate with its basis and ask the household to confirm them all once, "
+        "or to correct any item with how long a pack lasts them."
+    )
+    return result
+
+
+async def confirm_profile_estimates(ctx, args):
+    # Only after the household said the estimates are right
+    confirmed = confirm_estimates(ctx["session"], ctx["household_id"], on=ctx["today"])
+    names = []
+    for item in confirmed:
+        names.append(item.name)
+    return {"confirmed": names}
 
 
 async def add_headcount_change(ctx, args):
@@ -544,6 +569,36 @@ TOOLS = [
             lasts_days=field("integer", "Days the pack lasts the household"),
         ),
         "run": record_pack_lasts,
+    },
+    {
+        "name": "estimate_from_profile",
+        "description": "Starting daily use for items with no history, from published Indian "
+        "figures (ICMR-NIN My Plate, NSSO 2022-23) and the household profile. You only pick "
+        "each item's food group; the amounts are worked out in code. The estimates wait for "
+        "the household's one-time OK.",
+        "parameters": params(
+            items={
+                "type": "array",
+                "description": "The items to estimate, each with its food group",
+                "items": params(
+                    item=ITEM,
+                    food_group=field(
+                        "string",
+                        "rice; wheat (atta, roti); pulses (dals, chana, rajma); milk (milk, "
+                        "curd); oil (cooking oil, ghee); none (anything else)",
+                        enum=profile.FOOD_GROUPS,
+                    ),
+                ),
+            },
+        ),
+        "run": estimate_from_profile,
+    },
+    {
+        "name": "confirm_profile_estimates",
+        "description": "Confirm every estimate waiting for the household's OK. Only after the "
+        "household said they are right; corrections go through record_pack_lasts first.",
+        "parameters": params(),
+        "run": confirm_profile_estimates,
     },
     {
         "name": "add_headcount_change",
