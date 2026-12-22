@@ -1,9 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 
 import Orb from "./components/Orb";
-import { forgetToken, getMe, loginInTelegram, savedToken, saveToken, SignInNeeded } from "./lib/api";
+import SwiggyButton from "./components/SwiggyButton";
+import SwiggySheet from "./components/SwiggySheet";
+import { forgetToken, getMe, getSwiggy, loginInTelegram, savedToken, saveToken, SignInNeeded } from "./lib/api";
 import { setUpTelegram, telegramApp } from "./lib/telegram";
-import type { Me } from "./lib/types";
+import type { Me, SwiggyStatus } from "./lib/types";
 import Login from "./pages/Login";
 import Shop from "./pages/Shop";
 
@@ -11,7 +13,8 @@ import Shop from "./pages/Shop";
 const Spending = lazy(() => import("./pages/Spending"));
 
 // Signed out: the login page (inside Telegram the sign-in happens by itself).
-// Signed in: one full screen with two tabs, Shop (talk and shop) and Spending.
+// Signed in: one full screen with two tabs, Shop (talk and shop) and Spending, and the
+// Swiggy button in the header (connect, choose the address).
 
 type Tab = "shop" | "spending";
 
@@ -25,6 +28,9 @@ export default function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [tab, setTab] = useState<Tab>("shop");
   const [problem, setProblem] = useState("");
+  const [swiggy, setSwiggy] = useState<SwiggyStatus | null>(null);
+  const [swiggyOpen, setSwiggyOpen] = useState(false);
+  const [ask, setAsk] = useState<{ id: number; text: string } | null>(null);
   const inTelegram = telegramApp() !== null;
   const telegramTries = useRef(0);
 
@@ -38,6 +44,32 @@ export default function App() {
     forgetToken();
     setToken(null);
     setMe(null);
+    setSwiggy(null);
+    setSwiggyOpen(false);
+  }, []);
+
+  // Swiggy's state, checked again whenever the sheet closes or a reply says it is needed
+  const checkSwiggy = useCallback(() => {
+    getSwiggy()
+      .then(setSwiggy)
+      .catch((e: Error) => (e instanceof SignInNeeded ? signedOut() : undefined));
+  }, [signedOut]);
+
+  const openSwiggy = useCallback(() => {
+    checkSwiggy();
+    setSwiggyOpen(true);
+  }, [checkSwiggy]);
+
+  const closeSwiggy = useCallback(() => {
+    setSwiggyOpen(false);
+    checkSwiggy();
+  }, [checkSwiggy]);
+
+  // "Match them with Pantrio": the Shop page sends it to the assistant
+  const askPantrio = useCallback((text: string) => {
+    setSwiggyOpen(false);
+    setTab("shop");
+    setAsk({ id: Date.now(), text });
   }, []);
 
   useEffect(() => setUpTelegram(), []);
@@ -56,9 +88,12 @@ export default function App() {
   useEffect(() => {
     if (!token) return;
     getMe()
-      .then(setMe)
+      .then((found) => {
+        setMe(found);
+        checkSwiggy();
+      })
       .catch((e: Error) => (e instanceof SignInNeeded ? signedOut() : setProblem(e.message)));
-  }, [token, signedOut]);
+  }, [token, signedOut, checkSwiggy]);
 
   if (!token) {
     if (inTelegram && !problem) {
@@ -74,10 +109,10 @@ export default function App() {
   return (
     <div className="flex h-dvh flex-col overflow-hidden">
       <header className="shrink-0 border-b border-line">
-        <div className="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4 lg:px-8">
-          <div className="flex items-center gap-2">
+        <div className="mx-auto flex h-14 max-w-7xl items-center gap-2 px-4 sm:gap-4 lg:px-8">
+          <div className="flex shrink-0 items-center gap-2">
             <Orb state="idle" className="size-6" />
-            <span className="font-display text-xl">Pantrio</span>
+            <span className="hidden font-display text-xl sm:inline">Pantrio</span>
           </div>
 
           <nav aria-label="Pages" className="mx-auto flex rounded-full bg-card p-1 shadow-sm ring-1 ring-line">
@@ -87,7 +122,7 @@ export default function App() {
                 type="button"
                 onClick={() => setTab(item.id)}
                 aria-current={tab === item.id ? "page" : undefined}
-                className={`rounded-full px-4 py-1.5 text-sm font-semibold transition ${
+                className={`rounded-full px-3 py-1.5 text-sm font-semibold transition sm:px-4 ${
                   tab === item.id ? "bg-accent text-on-accent" : "text-hint hover:text-ink"
                 }`}
               >
@@ -96,14 +131,15 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="flex min-w-0 items-center gap-4">
+          <div className="flex min-w-0 items-center gap-3 sm:gap-4">
+            {swiggy && <SwiggyButton status={swiggy} onOpen={openSwiggy} />}
             {me && (
               <p className="hidden truncate text-sm text-hint md:block">
                 {me.household} · {me.name}
               </p>
             )}
             {!inTelegram && (
-              <button type="button" onClick={signedOut} className="text-sm font-medium text-link">
+              <button type="button" onClick={signedOut} className="shrink-0 text-sm font-medium text-link">
                 Log out
               </button>
             )}
@@ -113,13 +149,29 @@ export default function App() {
 
       <main className="min-h-0 flex-1">
         {tab === "shop" ? (
-          <Shop name={me?.name ?? ""} onSignedOut={signedOut} />
+          <Shop
+            name={me?.name ?? ""}
+            onSignedOut={signedOut}
+            onSwiggyNeeded={openSwiggy}
+            ask={ask}
+            onAsked={() => setAsk(null)}
+          />
         ) : (
           <Suspense fallback={<p className="p-6 text-center text-sm text-hint">Loading…</p>}>
             <Spending onSignedOut={signedOut} />
           </Suspense>
         )}
       </main>
+
+      {swiggyOpen && (
+        <SwiggySheet
+          status={swiggy}
+          onStatus={setSwiggy}
+          onAsk={askPantrio}
+          onClose={closeSwiggy}
+          onSignedOut={signedOut}
+        />
+      )}
     </div>
   );
 }

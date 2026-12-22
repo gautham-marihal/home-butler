@@ -285,6 +285,7 @@ class SwiggyLogin(Base):
     client_id: Mapped[str] = mapped_column(String(200))
     redirect_uri: Mapped[str] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger)  # told when it finishes
 
 
 # The household's Swiggy login and chosen delivery address

@@ -51,11 +51,20 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
   - a bottom bar with totals, the mic and Order this list;
   - an order review panel that opens when an order is proposed.
 
+- Connecting Swiggy without the admin API:
+  - `/swiggy` in the bot and a **Connect Swiggy** button in the web app (`/web/swiggy`, `/web/swiggy/login`, `/web/swiggy/addresses`, `/web/swiggy/address`);
+  - after the login, recent orders are imported, a single saved address is chosen, and the bot asks for the address with buttons (`swiggy/connect.py`);
+  - a **Match them now** button hands the unmatched products to the agent, which has a new tool `products_to_link`;
+  - a **Connect Swiggy** (or **Choose address**) button under any answer whose tool found Swiggy not connected, logged out or without an address;
+  - both say when the login works only on the computer that runs Pantrio (a `localhost` redirect).
+- Migration `0006`: `swiggy_login.telegram_chat_id`, the chat to tell when a login finishes.
+
 ### Fixed
 - Web list: a reviewed Swiggy cart shows only while its order waits for an OK (an old, never-ordered cart hid the current plan); `/web/list` includes the household's pending orders.
 - Web app: automatic sign-in again inside Telegram after a session expires; no regex lookbehind (crashed Safari before 16.4); the microphone and spoken reply stop when leaving the Shop tab; a waiting UPI payment stays reachable; Confirm errors show in the review; unique card keys; payment links only over https.
 
 ### Changed
+- On phones, the web app's header shows only the orb, and the Swiggy button is a short "Swiggy" with a dot, so nothing is cut off.
 - The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) now answers only requests from this machine or its local network; anything through a proxy or tunnel gets 404.
 - New frontend dependencies: `react`, `react-dom`, `recharts` (with `react-is`). Build and test tools: Vite, TypeScript 6.0 (typescript-eslint does not support 7 yet), Tailwind CSS, Vitest with jsdom and Testing Library, ESLint. Pinned in `frontend/package-lock.json`.
 - The Docker image builds the web app in a Node stage and serves it (`FRONTEND_DIST`). CI has a frontend job, and Dependabot watches npm.

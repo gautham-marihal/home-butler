@@ -1,4 +1,5 @@
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,11 +10,12 @@ from home_butler.core.errors import NotReadyError
 from home_butler.db.models import Member, TelegramInvite
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.pantry import items
-from tests.agent_fakes import FakeModel, say
+from tests.agent_fakes import FakeModel, say, use
 from tests.api.test_agent_api import order_script
-from tests.api.test_swiggy_api import ready_home
+from tests.api.test_swiggy_api import ready_home, swiggy_order
 from tests.conftest import NOW
 from tests.swiggy_fakes import fake_swiggy
+from tests.unit.test_telegram_app import FakeBot
 
 # The bot's logic (bot/chat.py and bot/members.py) without Telegram itself.
 # Telegram user ids, chat ids, names and the bot's username are test inputs.
@@ -521,3 +523,146 @@ async def test_unknown_buttons_are_ignored(session):
         assert answer["reply"] is None
     missing = await chat.on_button(session, deps, private(ADMIN), "order:confirm:999", NOW)
     assert missing["answer"] == "Order proposal 999 not found"
+
+
+# --------------------------------------------------
+# 5. CONNECTING SWIGGY
+# --------------------------------------------------
+# The login page is Swiggy's; the fake login server stands in for the browser.
+
+
+def login_button(replies):
+    (login,) = replies
+    ((label, url),) = login["buttons"]
+    assert label == "Log in to Swiggy"
+    return login, url
+
+
+def sent_texts_and_buttons(fake):
+    # What the fake Telegram bot sent: (text, [[(label, data), ...] per row])
+    found = []
+    for method, args in fake.sent:
+        if method != "send_message":
+            continue
+        rows = []
+        if args["markup"] is not None:
+            for row in args["markup"].inline_keyboard:
+                rows.append([(b.text, b.callback_data or b.url) for b in row])
+        found.append((args["text"], rows))
+    return found
+
+
+async def test_swiggy_connects_from_the_bot(client, api_swiggy, session):
+    deps, _ = make_deps(gateway=api_swiggy["gateway"])
+    await start_home(session, deps)
+    login, url = login_button(await command(session, deps, private(ADMIN), "/swiggy"))
+    assert url.startswith("https://")
+    assert "computer that runs Pantrio" in login["text"]  # the test redirect is localhost
+
+    # Two saved addresses and one past order (test inputs), then the browser logs in
+    api_swiggy["im"].addresses.append(
+        {"id": "addr-work", "addressLine": "2 Test Road", "addressCategory": "Work"}
+    )
+    api_swiggy["im"].orders = [swiggy_order("ORD-1", -60, [("Test Toned Milk", 2)], 60)]
+    fake = FakeBot()
+    client.app.state.bot = SimpleNamespace(bot=fake)
+    code, state = api_swiggy["login"].authorize(url)
+    page = client.get("/auth/swiggy/callback", params={"code": code, "state": state})
+    assert "Go back to Telegram" in page.text
+
+    (done, where) = sent_texts_and_buttons(fake)
+    assert done[0] == (
+        "Swiggy is connected.\nI added 1 recent order to your spending.\n"
+        "1 product from your orders is not matched to a pantry item yet."
+    )
+    assert done[1] == [[("Match it now", "swiggy:link")]]
+    assert where[0] == "Where should Swiggy deliver?"
+    assert [row[0][0] for row in where[1]] == ["Home · 1 Test Street", "Work · 2 Test Road"]
+    assert all(fake_chat == ADMIN for fake_chat in [a["chat_id"] for _, a in fake.sent])
+
+    # Tapping an address chooses it
+    tapped = await chat.on_button(session, deps, private(ADMIN), where[1][1][0][1], NOW)
+    assert tapped == {"answer": "Saved", "reply": chat.reply("Done. Swiggy orders go to Work.")}
+
+    # /swiggy again: connected, with a way to change it (the chosen one is ticked)
+    (status,) = await command(session, deps, private(ADMIN), "/swiggy")
+    assert status["text"] == "Swiggy is connected. Orders go to Work."
+    change = await chat.on_button(session, deps, private(ADMIN), "swiggy:addresses", NOW)
+    labels = [label for label, _ in change["reply"]["buttons"]]
+    assert labels == ["Home · 1 Test Street", "✓ Work · 2 Test Road"]
+    assert change["reply"]["stacked"] is True
+
+
+async def test_swiggy_login_only_in_a_private_chat(client, api_swiggy, session):
+    deps, _ = make_deps(gateway=api_swiggy["gateway"])
+    member = await start_home(session, deps)
+    members.link_group(session, GROUP, member, NOW)
+    assert texts(await command(session, deps, in_group(ADMIN), "/swiggy")) == [
+        "Send /swiggy to me in a private chat."
+    ]
+    group_tap = await chat.on_button(session, deps, in_group(ADMIN), "swiggy:login", NOW)
+    stranger_tap = await chat.on_button(session, deps, private(STRANGER), "swiggy:login", NOW)
+    for tap in (group_tap, stranger_tap):
+        assert tap == {"answer": "Send /swiggy to me in a private chat", "reply": None}
+    assert api_swiggy["login"].registrations == 0  # Swiggy was never asked
+
+
+async def test_login_button_and_match_button(client, api_swiggy, session):
+    deps, _ = make_deps(gateway=api_swiggy["gateway"])
+    await start_home(session, deps)
+    tapped = await chat.on_button(session, deps, private(ADMIN), "swiggy:login", NOW)
+    assert tapped["answer"] == "Log in on Swiggy's page"
+    assert tapped["reply"]["buttons"][0][1].startswith("https://")
+
+    match = await chat.on_button(session, deps, private(ADMIN), "swiggy:link", NOW)
+    assert match == {"answer": "Let's match them", "reply": None, "agent_text": chat.LINK_REQUEST}
+
+    old = await chat.on_button(session, deps, private(ADMIN), "swaddr:nothing", NOW)
+    assert old["answer"] == "Connect Swiggy first"
+
+
+async def test_agent_needing_swiggy_adds_the_connect_button(client, api_swiggy, session):
+    script = [use([("payment_options", {})]), say("Swiggy is not connected yet.")]
+    deps, _ = make_deps(script, gateway=api_swiggy["gateway"])
+    await start_home(session, deps)
+    replies = await chat.on_text(session, deps, private(ADMIN, "How can I pay?"), NOW)
+    assert replies == [
+        chat.reply("Swiggy is not connected yet."),
+        chat.reply("Swiggy needs you to log in.", [("Connect Swiggy", "swiggy:login")]),
+    ]
+
+
+async def test_agent_needing_an_address_adds_the_address_button(client, api_swiggy, session):
+    # Logged in with two saved addresses (test inputs), none chosen yet
+    script = [use([("search_swiggy", {"item": "Milk", "query": None})]), say("Choose one first.")]
+    deps, _ = make_deps(script, gateway=api_swiggy["gateway"])
+    owner = await start_home(session, deps)
+    items.add_item(session, owner.household_id, "Milk", "ml")
+    session.commit()
+    api_swiggy["im"].addresses.append(
+        {"id": "addr-work", "addressLine": "2 Test Road", "addressCategory": "Work"}
+    )
+    url = client.post(f"/api/households/{owner.household_id}/swiggy/login").json()["login_url"]
+    code, state = api_swiggy["login"].authorize(url)
+    client.get("/auth/swiggy/callback", params={"code": code, "state": state})
+
+    replies = await chat.on_text(session, deps, private(ADMIN, "Find milk"), NOW)
+    assert replies[-1] == chat.reply(
+        "Choose where Swiggy delivers.", [("Choose address", "swiggy:addresses")]
+    )
+    tapped = await chat.on_button(session, deps, private(ADMIN), "swiggy:addresses", NOW)
+    assert [label for label, _ in tapped["reply"]["buttons"]] == [
+        "Home · 1 Test Street",
+        "Work · 2 Test Road",
+    ]
+
+
+def test_connected_message_when_swiggy_answers_partly(session):
+    result = {"imported": None, "addresses": None, "chosen": None, "to_link": 3}
+    first, second = chat.swiggy_connected_replies(session, 1, result)
+    assert first["text"] == (
+        "Swiggy is connected.\nI could not read your recent orders just now. Ask me to import "
+        "them later.\n3 products from your orders are not matched to pantry items yet."
+    )
+    assert first["buttons"] == [("Match them now", "swiggy:link")]
+    assert second["text"] == "Swiggy's addresses could not be read. Send /swiggy to choose one."

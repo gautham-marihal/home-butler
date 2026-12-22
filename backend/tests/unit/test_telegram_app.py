@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 from telegram import Update
@@ -326,6 +328,51 @@ def test_buttons_become_a_keyboard():
         ("Confirm order", "order:confirm:1"),
         ("Decline", "x"),
     ]
+
+
+def test_link_buttons_and_stacked_rows():
+    link = telegram_app.keyboard([("Log in to Swiggy", "https://login.test/authorize")])
+    ((button,),) = link.inline_keyboard
+    assert (button.url, button.callback_data) == ("https://login.test/authorize", None)
+
+    stacked = telegram_app.keyboard([("Home", "swaddr:a"), ("Work", "swaddr:b")], stacked=True)
+    assert [[b.text for b in row] for row in stacked.inline_keyboard] == [["Home"], ["Work"]]
+
+
+async def test_match_button_hands_over_to_the_agent(session_factory):
+    owner_home(session_factory)
+    context = FakeContext(make_deps(session_factory, [say("Which item is Test Toned Milk?")]))
+    data = {
+        "update_id": 3,
+        "callback_query": {
+            "id": "q2",
+            "from": person(ADMIN),
+            "chat_instance": "test",
+            "data": "swiggy:link",
+            "message": {
+                "message_id": 8,
+                "date": 0,
+                "chat": {"id": ADMIN, "type": "private"},
+                "text": "Swiggy is connected.",
+            },
+        },
+    }
+    await telegram_app.on_button(Update.de_json(data, None), context)
+    # The button is answered first, then the agent's words arrive as a new message
+    assert context.bot.sent[0] == (
+        "answer_callback_query",
+        {"id": "q2", "text": "Let's match them"},
+    )
+    assert context.bot.messages() == ["Which item is Test Toned Milk?"]
+
+
+async def test_message_to_a_chat_that_fails_is_only_logged():
+    class BlockedBot:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            raise TelegramError("test: bot was blocked")
+
+    app = SimpleNamespace(bot=BlockedBot())
+    await telegram_app.tell_chat(app, ADMIN, [{"text": "Swiggy is connected.", "buttons": None}])
 
 
 # --------------------------------------------------

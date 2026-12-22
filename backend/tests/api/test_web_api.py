@@ -12,9 +12,9 @@ from home_butler.bot import chat
 from home_butler.core.config import Settings
 from home_butler.db.models import Member, TelegramChat
 from home_butler.web import auth
-from tests.agent_fakes import say
+from tests.agent_fakes import say, use
 from tests.api.test_agent_api import order_script, use_model
-from tests.api.test_swiggy_api import make_home, milk_in_plan, ready_home
+from tests.api.test_swiggy_api import make_home, milk_in_plan, ready_home, swiggy_order
 from tests.conftest import NOW
 from tests.integration.test_bot import make_deps, private
 from tests.swiggy_fakes import fake_swiggy
@@ -343,7 +343,72 @@ def test_decline_from_the_web(client, web, session):
 
 
 # --------------------------------------------------
-# 5. WHAT THE TUNNEL CAN REACH
+# 5. CONNECTING SWIGGY FROM THE PAGE
+# --------------------------------------------------
+
+
+def get_ok(client, url, user_id=OWNER):
+    response = client.get(url, headers=bearer(user_id))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_swiggy_connects_from_the_page(client, web, session):
+    home_on_telegram(client, session)
+    assert get_ok(client, "/web/swiggy") == {
+        "connected": False,
+        "login_expires_at": None,
+        "address_label": None,
+        "address_chosen": False,
+        "works_only_here": True,  # the test redirect is localhost
+        "to_link": 0,
+    }
+
+    # One saved address and one past order (test inputs); the browser logs in on Swiggy
+    web["im"].orders = [swiggy_order("ORD-1", -60, [("Test Toned Milk", 2)], 60)]
+    url = post_ok(client, "/web/swiggy/login")["login_url"]
+    code, state = web["login"].authorize(url)
+    page = client.get("/auth/swiggy/callback", params={"code": code, "state": state})
+    assert "go back to Pantrio" in page.text
+
+    status = get_ok(client, "/web/swiggy")
+    assert status["connected"] is True
+    assert (status["address_chosen"], status["address_label"]) == (True, "Home")  # the only one
+    assert status["to_link"] == 1  # the order's product is not matched to an item yet
+
+    # A second address to choose from
+    web["im"].addresses.append(
+        {"id": "addr-work", "addressLine": "2 Test Road", "addressCategory": "Work"}
+    )
+    listed = get_ok(client, "/web/swiggy/addresses")
+    assert [a["label"] for a in listed["addresses"]] == ["Home", "Work"]
+    unknown = client.put("/web/swiggy/address", json={"address_id": "zz"}, headers=bearer(OWNER))
+    assert unknown.status_code == 404
+    chosen = client.put(
+        "/web/swiggy/address", json={"address_id": "addr-work"}, headers=bearer(OWNER)
+    )
+    assert chosen.json()["address_label"] == "Work"
+
+
+def test_swiggy_routes_need_a_session(client, web, session):
+    home_on_telegram(client, session)
+    assert client.get("/web/swiggy").status_code == 401
+    assert client.post("/web/swiggy/login").status_code == 401
+    assert client.get("/web/swiggy/addresses", headers=bearer(STRANGER)).status_code == 401
+
+
+def test_reply_says_when_swiggy_needs_a_login(client, web, session):
+    home_on_telegram(client, session)
+    use_model(client, [use([("payment_options", {})]), say("Swiggy is not connected yet.")])
+    turn = post_ok(client, "/web/messages", json={"text": "How can I pay?"})
+    assert turn["swiggy_setup_needed"] is True
+
+    use_model(client, [say("Hello.")])
+    assert post_ok(client, "/web/messages", json={"text": "Hi"})["swiggy_setup_needed"] is False
+
+
+# --------------------------------------------------
+# 6. WHAT THE TUNNEL CAN REACH
 # --------------------------------------------------
 
 

@@ -29,6 +29,7 @@ export type Turn = {
   list: ShoppingList;
   heard?: string; // voice only: what was heard
   audio?: string | null; // voice only: the spoken reply as base64 MP3
+  swiggy_setup_needed?: boolean; // a tool found Swiggy logged out or without an address
 };
 
 export type OrderResult = {
@@ -40,6 +41,23 @@ export type OrderResult = {
 };
 
 export type PaymentResult = { status: string; message: string | null };
+
+export type SwiggyStatus = {
+  connected: boolean;
+  login_expires_at: string | null; // changes with every new login
+  address_label: string | null;
+  address_chosen: boolean;
+  works_only_here: boolean; // the login finishes only on the computer that runs Pantrio
+  to_link: number; // products from past orders not matched to a pantry item yet
+};
+
+export type SwiggyAddress = { id: string; label: string | null; line: string };
+
+export type SwiggyAddresses = {
+  addresses: SwiggyAddress[];
+  suggested_id: string | null;
+  chosen_id: string | null;
+};
 
 export type Me = { name: string; household: string; bot_username: string | null };
 

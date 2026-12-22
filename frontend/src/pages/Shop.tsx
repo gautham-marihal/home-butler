@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type FormEvent } from "react";
 
 import AssistantPanel from "../components/AssistantPanel";
 import Dock from "../components/Dock";
@@ -27,7 +27,19 @@ import type { OrderResult, Proposal, ShoppingList, Turn } from "../lib/types";
 const NO_MIC = "The microphone is not available here. Type instead, or send a voice note to the bot.";
 const ORDER_WORDS = "Order this list"; // what the order button says for you
 
-export default function Shop({ name, onSignedOut }: { name: string; onSignedOut: () => void }) {
+export default function Shop({
+  name,
+  onSignedOut,
+  onSwiggyNeeded,
+  ask,
+  onAsked,
+}: {
+  name: string;
+  onSignedOut: () => void;
+  onSwiggyNeeded?: () => void; // a reply found Swiggy not ready: open the Swiggy sheet
+  ask?: { id: number; text: string } | null; // words to send for the person (a button elsewhere)
+  onAsked?: () => void; // the words were taken, so they are sent once
+}) {
   const [list, setList] = useState<ShoppingList | null>(null);
   const [changes, setChanges] = useState<Record<string, Change>>({});
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -104,6 +116,7 @@ export default function Shop({ name, onSignedOut }: { name: string; onSignedOut:
     }
     setSaid({ you, reply: turn.reply });
     setVoiceReply(turn.audio ?? null);
+    if (turn.swiggy_setup_needed) onSwiggyNeeded?.();
     // Not when the page was left while the answer was on its way
     if (turn.audio && mounted.current) {
       speak(turn.audio, markItems(turn.reply, listNames(turn.list)), turn.reply);
@@ -158,6 +171,20 @@ export default function Shop({ name, onSignedOut }: { name: string; onSignedOut:
       setMic("idle");
     }
   }
+
+  // Words another part of the app asked to send: taken once, then sent
+  const sendAsked = useEffectEvent((text: string) => {
+    onAsked?.();
+    void say(text);
+  });
+  useEffect(() => {
+    if (!ask) return;
+    let live = true;
+    void Promise.resolve().then(() => live && sendAsked(ask.text));
+    return () => {
+      live = false;
+    };
+  }, [ask]);
 
   async function onSend(event: FormEvent) {
     event.preventDefault();

@@ -28,7 +28,7 @@ from home_butler.inputs.voice import MAX_BYTES
 
 log = logging.getLogger("home_butler.bot")
 
-COMMANDS = ["start", "newhousehold", "invite", "link", "new", "help"]
+COMMANDS = ["start", "newhousehold", "invite", "link", "swiggy", "new", "help"]
 
 
 # --------------------------------------------------
@@ -95,18 +95,39 @@ def message_in(update, text):
     }
 
 
-def keyboard(buttons):
+def keyboard(buttons, stacked=False):
+    # One row of buttons, or one button per row (stacked). https:// data opens a link.
     if not buttons:
         return None
-    row = [InlineKeyboardButton(label, callback_data=data) for label, data in buttons]
-    return InlineKeyboardMarkup([row])
+    made = []
+    for label, data in buttons:
+        if data.startswith("https://"):
+            made.append(InlineKeyboardButton(label, url=data))
+        else:
+            made.append(InlineKeyboardButton(label, callback_data=data))
+    if stacked:
+        return InlineKeyboardMarkup([[button] for button in made])
+    return InlineKeyboardMarkup([made])
+
+
+def markup(r):
+    return keyboard(r["buttons"], r.get("stacked", False))
 
 
 async def send_replies(context, chat_id, replies):
+    # context is anything with .bot: a handler's context, or the Application itself
     for r in replies:
         if r.get("voice"):
             await context.bot.send_voice(chat_id, voice=r["voice"])
-        await context.bot.send_message(chat_id, r["text"], reply_markup=keyboard(r["buttons"]))
+        await context.bot.send_message(chat_id, r["text"], reply_markup=markup(r))
+
+
+async def tell_chat(app, chat_id, replies):
+    # A message the bot starts itself (e.g. after a Swiggy login); failures are only logged
+    try:
+        await send_replies(app, chat_id, replies)
+    except TelegramError as exc:
+        log.warning("Could not send to the chat: %s", type(exc).__name__)
 
 
 async def run_with_session(context, handler, *args):
@@ -285,8 +306,14 @@ async def on_button(update, context):
             result["reply"]["text"],
             chat_id=msg["chat_id"],
             message_id=query.message.message_id,
-            reply_markup=keyboard(result["reply"]["buttons"]),
+            reply_markup=markup(result["reply"]),
         )
+
+    # A button that hands over to the agent: answered first, as the agent can take a while
+    if result.get("agent_text"):
+        await context.bot.send_chat_action(msg["chat_id"], "typing")
+        replies = await run_with_session(context, chat.on_agent_request, msg, result["agent_text"])
+        await send_replies(context, msg["chat_id"], replies)
 
 
 async def on_error(update, context):

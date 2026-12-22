@@ -19,6 +19,16 @@ LOGIN_TIMEOUT = timedelta(minutes=10)  # phone + OTP on Swiggy's page
 REFRESH_MARGIN = timedelta(seconds=60)  # Swiggy: refresh when 60 s or less remain
 
 
+class SwiggyNotConnectedError(NotReadyError):
+    # The household has not logged in to Swiggy yet (or logged out)
+    pass
+
+
+class SwiggyNoAddressError(NotReadyError):
+    # Logged in, but the delivery address is not chosen yet
+    pass
+
+
 # --------------------------------------------------
 # 1. FIND THE HOUSEHOLD'S SWIGGY ACCOUNT
 # --------------------------------------------------
@@ -32,7 +42,7 @@ def get_account(session, household_id):
     get_household(session, household_id)
     account = find_account(session, household_id)
     if account is None:
-        raise NotReadyError("Connect Swiggy first")
+        raise SwiggyNotConnectedError("Connect Swiggy first")
     return account
 
 
@@ -46,7 +56,7 @@ def set_address(session, household_id, address_id, label):
 
 def require_address(account):
     if not account.address_id:
-        raise NotReadyError("Choose the Swiggy delivery address first")
+        raise SwiggyNoAddressError("Choose the Swiggy delivery address first")
     return account.address_id
 
 
@@ -55,8 +65,9 @@ def require_address(account):
 # --------------------------------------------------
 
 
-async def start_login(session, gateway, household_id, now):
-    # The Swiggy page where the household logs in with phone and OTP
+async def start_login(session, gateway, household_id, now, telegram_chat_id=None):
+    # The Swiggy page where the household logs in with phone and OTP.
+    # telegram_chat_id: the chat to tell when the login finishes (None from the web app).
     get_household(session, household_id)
     redirect_uri = gateway.require_redirect_uri()
     get_fernet(gateway.encryption_key)  # check the key before going to Swiggy
@@ -82,6 +93,7 @@ async def start_login(session, gateway, household_id, now):
             client_id=client.client_id,
             redirect_uri=redirect_uri,
             created_at=now,
+            telegram_chat_id=telegram_chat_id,
         )
     )
     session.flush()
@@ -92,6 +104,14 @@ async def start_login(session, gateway, household_id, now):
         challenge=challenge,
         state=state,
     )
+
+
+def login_chat_id(session, state):
+    # The Telegram chat a login was started from, if any (read before finish_login uses it up)
+    login = session.scalar(select(SwiggyLogin).where(SwiggyLogin.state == state))
+    if login is None:
+        return None
+    return login.telegram_chat_id
 
 
 async def finish_login(session, gateway, state, code, now):

@@ -7,6 +7,7 @@ type TelegramWebApp = {
   ready: () => void;
   expand: () => void;
   openTelegramLink?: (url: string) => void;
+  openLink?: (url: string) => void;
 };
 
 type WithTelegram = { Telegram?: { WebApp?: TelegramWebApp } };
@@ -14,6 +15,15 @@ type WithTelegram = { Telegram?: { WebApp?: TelegramWebApp } };
 export function telegramApp() {
   const app = (window as WithTelegram).Telegram?.WebApp;
   return app && app.initData ? app : null;
+}
+
+// A page outside Pantrio (like Swiggy's login): Telegram opens it in the browser.
+// Elsewhere it is a normal link, so this returns false and the link opens itself.
+export function openOutside(url: string) {
+  const app = telegramApp();
+  if (!app?.openLink) return false;
+  app.openLink(url);
+  return true;
 }
 
 // Inside Telegram: tell it the page is ready, use the full height and its colour scheme

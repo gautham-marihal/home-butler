@@ -1,5 +1,6 @@
 # Opens a public HTTPS address for the web app (Telegram Mini Apps need HTTPS).
 # Needs cloudflared: winget install --id Cloudflare.cloudflared
+# Full steps and fixes: docs/tunnel.md
 #
 # 1. Start the backend (port 8000), then run this: .\scripts\tunnel.ps1
 # 2. Copy the https://<random>.trycloudflare.com address it prints into PUBLIC_URL in .env

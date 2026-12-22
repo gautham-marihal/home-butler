@@ -335,6 +335,40 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
 
 ---
 
+## 2026-12-22 · Phase 5.1: connecting Swiggy the easy way
+
+Connecting Swiggy used to need an admin API call and an address id. Now it takes one button and a few taps, from the bot or the web app.
+
+**How it works:**
+- `/swiggy` (private chat only) or the web app's **Connect Swiggy** starts the same OAuth login as before. The bot's login remembers its chat (migration `0006`).
+- When Swiggy sends the browser back, the callback:
+  1. finishes the login;
+  2. imports recent orders;
+  3. reads the saved addresses, choosing the address when there is only one;
+  4. sends the chat a summary with one button per address.
+  If Swiggy fails during steps 2 or 3, the login is kept and the message says what to do.
+- Address buttons carry a short hash of the address id (Telegram allows 64 bytes of button data). The id is checked against Swiggy's list again on the tap.
+- The web panel notices the login on its own, by polling `/web/swiggy` every 3 seconds until `login_expires_at` changes. It stops after 10 minutes, when the login link runs out.
+- The login link is fetched when the panel opens and shown as a plain link, so a popup blocker can't stop it. Inside Telegram it opens through `openLink`.
+- **Match them now** hands over to the agent with a new tool, `products_to_link`. Telegram answers the button first, because the agent can take longer than a button may wait.
+- When a tool finds Swiggy not connected or logged out (`SwiggyNotConnectedError`, `SwiggyAuthError`), the turn says so and the bot and the page add a Connect Swiggy button.
+
+**Bug check (same day):** five problems found by reading the change; each has a test now.
+- An answer from Swiggy in a shape we did not expect, while importing orders right after the login, crashed the callback with an error page even though the login had worked. The steps after login are extras now: any failure there is logged and the login stays.
+- When the address was not chosen yet, the agent's tools failed with no button to fix it. Now the bot adds **Choose address** (and the page opens its Swiggy panel); the web reply field is now `swiggy_setup_needed`.
+- Matching past products could leave them unmatched forever: past order lines are matched by name, and the agent linked under the search result's name, which may differ. It now links under the name as the orders give it, with the ids and pack size from search.
+- Web panel: a login link left open for 10 minutes had run out; it is now swapped a minute before. With one saved address (chosen by itself) the panel still showed the address list; it now moves on.
+- Verified: backend 377 passed, 2 skipped (ffmpeg); frontend lint, type check, 36 tests and the build pass.
+
+**Limit:** Swiggy accepts `http://localhost` as the return address only during development. Until Swiggy approves the app, the login finishes only in a browser on the computer that runs Pantrio. Both the bot and the panel say this.
+
+**Verified:**
+- Backend: ruff and format pass; 375 passed, 2 skipped (ffmpeg); migration `0006` upgrades, checks and downgrades cleanly.
+- Frontend: lint, type check, 34 tests and the build pass.
+- Pages rendered in Edge with fake test data (desktop and phone, light and dark), checked by eye. The phone header was cut off and is now compact.
+
+---
+
 ## Open items
 
 - **Live check on a real account** (needs a phone + OTP login), with read-only calls first:
@@ -351,6 +385,7 @@ The backend jobs (Python 3.12–3.14) and the Security workflow passed on the fi
   - voice notes with the chosen `TRANSCRIBE_MODEL`;
   - whether `AGENT_MODEL` reads photos;
   - a group with privacy mode off.
+- **Live check of the easy Swiggy connect**: `/swiggy` → login → the bot's address question, on the real account.
 - **Live check of the web app**:
   - the tunnel and `PUBLIC_URL`;
   - the **Open Pantrio** button and the Mini App sign-in;

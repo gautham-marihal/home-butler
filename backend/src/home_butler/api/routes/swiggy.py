@@ -1,7 +1,7 @@
 from html import escape
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Response, status
+from fastapi import APIRouter, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
 
 from home_butler.api.deps import NowDep, SessionDep, SwiggyDep
@@ -29,10 +29,12 @@ from home_butler.api.schemas import (
     SwiggyStatusOut,
     SwiggyUnlinkedOut,
 )
+from home_butler.bot import chat
+from home_butler.bot.telegram_app import tell_chat
 from home_butler.core.errors import NotFoundError, NotReadyError
 from home_butler.core.money import to_rupees
 from home_butler.households.service import get_household, household_today
-from home_butler.swiggy import accounts, addresses, catalog, history, recovery
+from home_butler.swiggy import accounts, addresses, catalog, connect, history, recovery
 from home_butler.swiggy import cart as cart_service
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.oauth import OAuthError
@@ -119,6 +121,7 @@ async def start_login(
 
 
 async def login_callback(
+    request: Request,
     session: SessionDep,
     now: NowDep,
     swiggy: SwiggyDep,
@@ -130,11 +133,25 @@ async def login_callback(
     if error or not code or not state:
         reason = error or "the answer from Swiggy was incomplete"
         return html_page(f"Swiggy login did not finish: {reason}", status.HTTP_400_BAD_REQUEST)
+    chat_id = accounts.login_chat_id(session, state)
     try:
-        await accounts.finish_login(session, swiggy, state=state, code=code, now=now)
+        account = await accounts.finish_login(session, swiggy, state=state, code=code, now=now)
     except (NotFoundError, NotReadyError, OAuthError) as exc:
         return html_page(f"Swiggy login did not finish: {exc}", status.HTTP_400_BAD_REQUEST)
-    return html_page("Swiggy is connected. You can close this tab.", status.HTTP_200_OK)
+    session.commit()
+
+    # Recent orders and the delivery address, so nobody has to ask for them
+    household_id = account.household_id
+    result = await connect.after_login(session, swiggy, household_id, now)
+
+    bot = getattr(request.app.state, "bot", None)
+    if chat_id is not None and bot is not None:
+        replies = chat.swiggy_connected_replies(session, household_id, result)
+        await tell_chat(bot, chat_id, replies)
+        return html_page("Swiggy is connected. Go back to Telegram to finish.", status.HTTP_200_OK)
+    return html_page(
+        "Swiggy is connected. You can close this tab and go back to Pantrio.", status.HTTP_200_OK
+    )
 
 
 @router.delete("/households/{household_id}/swiggy", status_code=status.HTTP_204_NO_CONTENT)
