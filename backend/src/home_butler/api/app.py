@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -25,7 +26,12 @@ from home_butler.api.deps import (
 from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy, web
 from home_butler.bot.telegram_app import build_bot, start_bot, stop_bot
 from home_butler.core.config import admin_ids, get_settings
-from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
+from home_butler.core.errors import (
+    ConflictError,
+    NotFoundError,
+    NotReadyError,
+    TooManyRequestsError,
+)
 from home_butler.core.logging import configure_logging, request_id
 from home_butler.db.session import get_sessionmaker
 from home_butler.inputs.video import extract_frames
@@ -44,6 +50,33 @@ DEFAULT_SWIGGY_CALLBACK = "/auth/swiggy/callback"
 LOCAL_ONLY = ("/api", "/docs", "/redoc", "/openapi.json")
 # Headers a proxy or tunnel adds (cloudflared sets Cf-Connecting-Ip and X-Forwarded-For)
 PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "forwarded", "x-real-ip")
+
+# A request id from the caller is kept only when it is short and plain (it goes in the logs)
+SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+# What the web app may load: its own files, Telegram's Mini App script, Swiggy's product
+# photos and the spoken reply (a data: URL). Only Telegram may show it inside a frame.
+APP_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self' https://telegram.org",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https://*.swiggy.com",
+        "media-src 'self' data: blob:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+    )
+)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "microphone=(self), camera=(), geolocation=(), payment=()",
+}
+# Answers about the household are never kept by a browser or proxy cache
+PRIVATE_PATHS = ("/web", "/auth")
 
 log = logging.getLogger("home_butler.http")
 
@@ -109,6 +142,7 @@ def create_app(with_bot=False):
     app = FastAPI(title="Home Butler", version=__version__, lifespan=lifespan)
     app.state.bot_username = None
     app.state.bot = None
+    app.state.login_starts = {}  # caller -> when they last started a web login
 
     # --------------------------------------------------
     # 1. LOG EVERY REQUEST
@@ -116,7 +150,8 @@ def create_app(with_bot=False):
 
     @app.middleware("http")
     async def log_requests(request, call_next):
-        rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        given = request.headers.get("X-Request-ID", "")
+        rid = given if SAFE_REQUEST_ID.fullmatch(given) else uuid.uuid4().hex[:12]
         token = request_id.set(rid)
         started = time.perf_counter()
         try:
@@ -135,6 +170,19 @@ def create_app(with_bot=False):
             raise
         finally:
             request_id.reset(token)
+
+    @app.middleware("http")
+    async def security_headers(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        # The admin docs (this PC only) load their page from a CDN, so no policy there
+        if not path.startswith(LOCAL_ONLY):
+            response.headers.setdefault("Content-Security-Policy", APP_POLICY)
+        if path.startswith(PRIVATE_PATHS):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.middleware("http")
     async def admin_api_only_here(request, call_next):
@@ -163,6 +211,10 @@ def create_app(with_bot=False):
     @app.exception_handler(ConflictError)
     async def conflict(request, exc):
         return error_response(status.HTTP_409_CONFLICT, exc)
+
+    @app.exception_handler(TooManyRequestsError)
+    async def too_many(request, exc):
+        return error_response(status.HTTP_429_TOO_MANY_REQUESTS, exc, "too_many")
 
     @app.exception_handler(IntegrityError)
     async def integrity(request, exc):

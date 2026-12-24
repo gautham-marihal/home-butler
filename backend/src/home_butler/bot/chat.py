@@ -13,7 +13,7 @@ from home_butler.households.service import household_today
 from home_butler.inputs import readings
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.pantry import items
-from home_butler.swiggy import accounts, addresses, connect
+from home_butler.swiggy import accounts, addresses, connect, picks
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import SwiggyAuthError, SwiggyError
@@ -319,6 +319,10 @@ async def agent_turn(session, deps, chat, text, now):
     replies = []
     for part in split_text(turn["reply"]):
         replies.append(reply(part))
+    if turn["picks_shown"]:
+        board = picks_reply(session, chat.household_id)
+        if board is not None:
+            replies.append(board)
     for proposal in turn["proposals"]:
         if proposal.id not in shown:
             replies.append(proposal_reply(proposal))
@@ -340,6 +344,44 @@ async def on_agent_request(session, deps, msg, text, now):
         return not_for_us(msg)
     session.commit()
     return await agent_turn(session, deps, chat, text, now)
+
+
+def pick_line(pick):
+    # One pick of the board as a line of text
+    if pick["status"] == "ordered":
+        return f"✓ {pick['wanted']}: ordered"
+    if pick["state"] == "not_found":
+        return f"• {pick['wanted']}: not found on Swiggy"
+    if pick["status"] == "suggested" and pick["state"] in ("at_home", "on_list"):
+        return f"• {pick['wanted']}: {pick['note']}"
+
+    text = f"{pick['wanted']}: {pick['name']}"
+    if pick["size"]:
+        text += f", {pick['size']}"
+    if pick["price_paise"] is not None:
+        text += f" · Rs {to_rupees(pick['price_paise'])}"
+    if not pick["in_stock"]:
+        text += " (out of stock)"
+    if pick["status"] == "added":
+        return f"✓ {text}"
+    return f"• {text}"
+
+
+def picks_reply(session, household_id):
+    # The board as a message, with Add all while there is something left to add
+    board = picks.board(session, household_id)
+    if board is None:
+        return None
+    lines = [board["title"]]
+    to_add = 0
+    for pick in board["picks"]:
+        lines.append(pick_line(pick))
+        if pick["status"] == "suggested" and pick["state"] == "to_buy" and pick["in_stock"]:
+            to_add += 1
+    buttons = None
+    if to_add:
+        buttons = [(f"Add all {to_add} to the list", f"picks:addall:{board['picks'][0]['id']}")]
+    return reply("\n".join(lines), buttons)
 
 
 def proposal_reply(proposal):
@@ -387,7 +429,20 @@ async def on_button(session, deps, msg, data, now):
         return await payment_button(session, deps, chat.household_id, record_id, now)
     if kind == "photo" and action in ("save", "cancel"):
         return photo_button(session, chat.household_id, action, record_id, now)
+    if kind == "picks" and action == "addall":
+        return picks_button(session, chat.household_id, record_id, now)
     return {"answer": "This button is not used any more", "reply": None}
+
+
+def picks_button(session, household_id, first_pick_id, now):
+    # Add all from the board the button was under, if that board is still the one on show
+    shown = picks.shown_picks(session, household_id)
+    if not shown or shown[0].id != first_pick_id:
+        return {"answer": "A newer list of products replaced this one", "reply": None}
+    added = picks.add_all(session, household_id, now)
+    session.commit()
+    answer = f"Added {counted(len(added), 'item', 'items')} to the list"
+    return {"answer": answer, "reply": picks_reply(session, household_id)}
 
 
 def photo_button(session, household_id, action, reading_id, now):

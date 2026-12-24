@@ -16,3 +16,8 @@ class NotReadyError(ValueError):
 class ConflictError(ValueError):
     # The request clashes with what is already saved (a duplicate name or order)
     pass
+
+
+class TooManyRequestsError(Exception):
+    # The same caller asked too often in a short time
+    pass

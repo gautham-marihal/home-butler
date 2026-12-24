@@ -17,7 +17,7 @@ from tests.api.test_agent_api import order_script, use_model
 from tests.api.test_swiggy_api import make_home, milk_in_plan, ready_home, swiggy_order
 from tests.conftest import NOW
 from tests.integration.test_bot import make_deps, private
-from tests.swiggy_fakes import fake_swiggy
+from tests.swiggy_fakes import fake_swiggy, stock_pasta
 from tests.unit.test_web_auth import TOKEN, signed_init_data
 
 # The web app's API (/web/...): signing in, the list, talking, ordering and the dashboard.
@@ -126,6 +126,25 @@ def test_login_codes_expire(client, web, session):
     with pytest.raises(Exception, match="used up or expired"):
         auth.approve_login(session, code, OWNER, later)
     assert client.post("/web/login/check", json={"code": "unknown"}).json() == {"status": "expired"}
+
+
+def test_login_starts_are_limited_per_caller(client, web, session):
+    # Each start saves a code, so one caller cannot flood the table
+    home_on_telegram(client, session)
+    for _ in range(web_routes.LOGIN_STARTS):
+        assert client.post("/web/login/start").status_code == 200
+    blocked = client.post("/web/login/start")
+    assert blocked.status_code == 429
+    assert "Too many logins" in blocked.json()["detail"]
+    other = client.post("/web/login/start", headers={"Cf-Connecting-Ip": "203.0.113.5"})
+    assert other.status_code == 200  # another caller through the tunnel (test address)
+
+    starts = {}
+    for _ in range(web_routes.LOGIN_STARTS):
+        web_routes.count_login_start(starts, "x", NOW)
+    later = NOW + web_routes.LOGIN_WINDOW
+    web_routes.count_login_start(starts, "x", later)  # the old ones ran out
+    assert starts == {"x": [later]}
 
 
 def test_browser_login_needs_the_running_bot(client, web):
@@ -408,7 +427,110 @@ def test_reply_says_when_swiggy_needs_a_login(client, web, session):
 
 
 # --------------------------------------------------
-# 6. WHAT THE TUNNEL CAN REACH
+# 6. SWIGGY PICKS ON THE BOARD
+# --------------------------------------------------
+
+PASTA_SCRIPT = [
+    use(
+        [
+            (
+                "show_products",
+                {
+                    "title": "White sauce pasta",
+                    "items": [
+                        {"name": "Penne", "query": "penne pasta", "packs": None},
+                        {"name": "Butter", "query": None, "packs": None},
+                        {"name": "Cheese", "query": None, "packs": None},
+                    ],
+                    "follow_ups": [
+                        "Make it for 4",
+                        " Make it  for 4 ",
+                        "A suggestion far too long to fit on a button",
+                        "Cheaper picks",
+                        "Skip the cheese",
+                        "One too many",
+                    ],
+                },
+            )
+        ]
+    ),
+    say("I picked Penne and Butter. Cheese is out of stock."),
+]
+
+
+def pasta_turn(client, web, session, monkeypatch):
+    hid, _ = ready_home(client, web)
+    on_telegram(session, hid, OWNER)
+    stock_pasta(web["im"], monkeypatch)
+    use_model(client, list(PASTA_SCRIPT))
+    return hid, post_ok(client, "/web/messages", json={"text": "What do I need for pasta?"})
+
+
+def test_reply_puts_picks_on_the_board(client, web, session, monkeypatch):
+    _, turn = pasta_turn(client, web, session, monkeypatch)
+    assert turn["picks_shown"] is True
+    assert turn["follow_ups"] == ["Make it for 4", "Cheaper picks", "Skip the cheese"]
+    board = turn["list"]["board"]
+    assert board["title"] == "White sauce pasta"
+    penne, butter, cheese = board["picks"]
+    assert (penne["wanted"], penne["name"], penne["price_paise"]) == ("Penne", "Test Penne", 9900)
+    assert penne["image_url"].startswith("https://media-assets.swiggy.com/")
+    assert (penne["state"], penne["status"]) == ("to_buy", "suggested")
+    assert cheese["in_stock"] is False
+
+    # Opening the page again shows the same board; a reply without picks keeps it
+    assert client.get("/web/list", headers=bearer(OWNER)).json()["board"] == board
+    use_model(client, [say("Hello.")])
+    hello = post_ok(client, "/web/messages", json={"text": "Hi"})
+    assert (hello["picks_shown"], hello["follow_ups"]) == (False, [])
+    assert hello["list"]["board"] == board
+
+
+def test_add_remove_and_close_from_the_page(client, web, session, monkeypatch):
+    _, turn = pasta_turn(client, web, session, monkeypatch)
+    penne, butter, cheese = turn["list"]["board"]["picks"]
+
+    shown = post_ok(client, "/web/picks/add-all")
+    groups = {g["category"]: g["lines"] for g in shown["groups"]}
+    added = groups["For White sauce pasta"]
+    assert [(line["name"], line["pick_id"]) for line in added] == [
+        ("Test Penne", penne["id"]),
+        ("Test Butter", butter["id"]),
+    ]
+    assert added[0]["image_url"] == penne["image_url"]
+    planned = [
+        line for name, lines in groups.items() if name != "For White sauce pasta" for line in lines
+    ]
+    assert [(line["name"], line["pick_id"]) for line in planned] == [("Milk", None)]
+
+    refused = client.post(f"/web/picks/{cheese['id']}/add", headers=bearer(OWNER))
+    assert refused.status_code == 422
+    assert "out of stock" in refused.json()["detail"]
+
+    removed = client.delete(f"/web/picks/{penne['id']}", headers=bearer(OWNER)).json()
+    statuses = [p["status"] for p in removed["board"]["picks"]]
+    assert statuses == ["suggested", "added", "suggested"]
+    again = post_ok(client, f"/web/picks/{penne['id']}/add")
+    assert [p["status"] for p in again["board"]["picks"]][0] == "added"
+
+    closed = post_ok(client, "/web/board/close")
+    assert closed["board"] is None
+    names = [line["name"] for g in closed["groups"] for line in g["lines"]]
+    assert "Test Butter" in names and "Test Penne" in names
+
+
+def test_picks_are_only_the_households_own(client, web, session, monkeypatch):
+    _, turn = pasta_turn(client, web, session, monkeypatch)
+    pick = turn["list"]["board"]["picks"][0]["id"]
+    home_on_telegram(client, session, NEIGHBOUR)
+    assert client.post(f"/web/picks/{pick}/add", headers=bearer(NEIGHBOUR)).status_code == 404
+    assert client.delete(f"/web/picks/{pick}", headers=bearer(NEIGHBOUR)).status_code == 404
+    assert client.get("/web/list", headers=bearer(NEIGHBOUR)).json()["board"] is None
+    assert client.post("/web/picks/add-all").status_code == 401
+
+
+# --------------------------------------------------
+# 7. WHAT THE TUNNEL CAN REACH
 # --------------------------------------------------
 
 

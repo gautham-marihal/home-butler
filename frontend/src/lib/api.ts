@@ -96,6 +96,12 @@ export const declineProposal = (id: number) =>
 export const checkPayment = (checkoutId: number) =>
   post<PaymentResult>(`/checkouts/${checkoutId}/payment`);
 
+// The board of Swiggy picks: each answers with the whole list again
+export const addPick = (id: number) => post<ShoppingList>(`/picks/${id}/add`);
+export const addAllPicks = () => post<ShoppingList>("/picks/add-all");
+export const removePick = (id: number) => call<ShoppingList>(`/picks/${id}`, { method: "DELETE" });
+export const closeBoard = () => post<ShoppingList>("/board/close");
+
 // --------------------------------------------------
 // 3. CONNECTING SWIGGY
 // --------------------------------------------------

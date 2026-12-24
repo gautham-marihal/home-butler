@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
 
@@ -17,6 +18,9 @@ from home_butler.pantry.items import get_item, in_item_unit
 from home_butler.swiggy.accounts import get_account, instamart, require_address
 from home_butler.swiggy.packs import parse_pack
 
+SWIGGY_IMAGES = "https://media-assets.swiggy.com/swiggy/image/upload/"
+CARD_IMAGE = "fl_lossy,f_auto,q_auto,w_400/"  # 400 px wide: sharp on a phone's card
+
 # --------------------------------------------------
 # 1. READ SWIGGY'S PRODUCTS
 # --------------------------------------------------
@@ -31,6 +35,20 @@ def money(value):
         return to_paise(Decimal(text))
     except (InvalidOperation, ValueError):
         return None
+
+
+def small_image(url):
+    # A product photo sized for a card. Swiggy's image server makes smaller copies when the
+    # size goes after "upload/" (a 780 KB photo comes back as about 35 KB). Only https from
+    # Swiggy's own servers, so no other site learns who looks at the page.
+    if not isinstance(url, str) or not url.startswith("https://") or len(url) > 400:
+        return None
+    host = urlsplit(url).hostname or ""
+    if host != "swiggy.com" and not host.endswith(".swiggy.com"):
+        return None
+    if url.startswith(SWIGGY_IMAGES) and not url.startswith(SWIGGY_IMAGES + "fl_"):
+        return SWIGGY_IMAGES + CARD_IMAGE + url.removeprefix(SWIGGY_IMAGES)
+    return url
 
 
 def product_choices(data):
@@ -63,6 +81,7 @@ def product_choices(data):
                     "mrp_paise": money(price.get("mrp")),
                     "in_stock": bool(variant.get("isInStockAndAvailable")),
                     "max_quantity": variant.get("maxQuantity"),
+                    "image_url": small_image(variant.get("imageUrl")),
                 }
             )
     return choices

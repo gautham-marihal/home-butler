@@ -369,6 +369,55 @@ Connecting Swiggy used to need an admin API call and an address id. Now it takes
 
 ---
 
+## 2026-12-22 · Phase 5.2: Swiggy products on the Shop page
+
+Asking "What do I need for white sauce pasta?" gave a long essay and no products. The page now answers like a shop assistant: the products on the left, a short answer on the right. The design was agreed on a canvas first.
+
+**How it works:**
+- The agent calls `show_products` with a title and the things needed (name, search words, packs). `find_picks` searches Swiggy for each one inside one session and keeps the best product: the household's usual product if it shows up, else the first in stock.
+- Each thing gets a state from the pantry, not from the model: on this week's list (the plan orders some), at home (stock above zero), not found, or to buy.
+- Picks are stored (migration `0007`, `swiggy_pick`) so the page, the bot and the cart all see the same ones. A new request replaces the products not yet added; added ones stay until they are ordered or removed.
+- Added picks join the next `build_cart` with the plan. The same product in both is one cart line with the quantities added. After checkout each pick remembers its checkout, so it counts as ordered once that order is placed.
+- Photos are Swiggy's own image links (https only), resized through Swiggy's image service to 400 px: a test photo went from 781 KB to 34 KB. A product without a photo shows its category icon.
+- Follow-up chips come from the agent (`follow_ups`, at most 3, 40 characters each), not from fixed text.
+
+**Checked before building:** one read-only Swiggy search for "milk" with the household's permission. 20 products, and all 46 sizes had a photo link on `media-assets.swiggy.com`. Only field names and counts were printed.
+
+**Bugs found while building:** `packs=0` was taken as "not given" and became 1; it is now refused. A list card cut long product names to "Test Br..."; names now wrap and **Remove** sits under the size. After the first live try: the backend had not been restarted, so the agent had no show_products and used add_item instead (add_item now says it is only for tracking); and the board did not scroll, because its box had no set height, so rows ran behind the bottom bar.
+
+**Bug check (same day):** a product could be taken off the list while its cart waited for Confirm, or while its order was being placed or paid. That only took it off Pantrio's list, not out of the Swiggy cart, so it would still be ordered. Removing is now refused then, with a message to decline or settle that order first (the agent's remove_from_list reports it per name); a test covers each case.
+
+**Verified:**
+- Backend: ruff and format pass; 397 passed, 2 skipped (ffmpeg); coverage 94% (`picks.py` 98%). Migration `0007` upgrades, checks and downgrades cleanly on a scratch database.
+- Frontend: lint, type check, 46 tests and the build pass.
+- Pages rendered in Edge with fake test data (desktop and phone, light and dark, products, list, a long answer), checked by eye.
+
+**Security review (same day):** checked the whole app, not only this phase.
+- **Found nothing leaking:**
+  - no secrets in the repository or its history;
+  - `.env` and the databases are ignored by git;
+  - no bot token, Swiggy tokens or login codes in the logs.
+- **Checked and safe:**
+  - Through the tunnel, the admin API and docs answer 404, including tricks like `/%61pi`, `//api` and `/app/../api`.
+  - The web API needs a valid session; forged sessions are refused.
+  - Telegram's sign-in data is checked with HMAC and an age limit.
+  - Browser login codes are random, stored hashed, last 5 minutes and work once.
+  - The Swiggy callback escapes what it shows.
+  - In groups, only household members can confirm orders.
+  - No raw HTML on the page; payment links must be https.
+  - npm audit and pip-audit found no known issues.
+- **Gaps closed:**
+  - Added security headers (Content Security Policy, `nosniff`, `no-referrer`, microphone-only permissions, `no-store` on household data). The policy was checked in Edge on the real login page and on the signed-in pages with real Swiggy photos: nothing the app uses is blocked.
+  - At most 10 web-login starts per visitor in 5 minutes (each start saves a code).
+  - Product photos only from Swiggy's servers, so no other site learns who views them.
+  - Request ids from callers kept only when short and plain, because they go into the logs.
+- **Left as is, on purpose:**
+  - The session is in the browser's localStorage, as is usual for a Telegram Mini App; the new policy limits what an injected script could do.
+  - Logging out clears only this browser. Sessions end after 7 days, when the person leaves the household, or when the bot token changes.
+- Verified: backend 400 passed, 2 skipped (ffmpeg).
+
+---
+
 ## Open items
 
 - **Live check on a real account** (needs a phone + OTP login), with read-only calls first:
@@ -391,6 +440,7 @@ Connecting Swiggy used to need an admin API call and an address id. Now it takes
   - the **Open Pantrio** button and the Mini App sign-in;
   - the browser sign-in through the bot;
   - recording in Telegram's in-app browser on Android and iPhone. If the mic is blocked there, the page says so and typing still works.
+- **Live check of Swiggy products on the Shop page**: `show_products` with the real agent and a real search, then adding them and reviewing the cart (changing the real cart only with a go-ahead).
 - **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because the agent's model provider (OpenAI for now) processes household data outside India.
 
 ## Next

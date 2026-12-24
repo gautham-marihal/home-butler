@@ -14,7 +14,7 @@ from tests.agent_fakes import FakeModel, say, use
 from tests.api.test_agent_api import order_script
 from tests.api.test_swiggy_api import ready_home, swiggy_order
 from tests.conftest import NOW
-from tests.swiggy_fakes import fake_swiggy
+from tests.swiggy_fakes import fake_swiggy, stock_pasta
 from tests.unit.test_telegram_app import FakeBot
 
 # The bot's logic (bot/chat.py and bot/members.py) without Telegram itself.
@@ -666,3 +666,53 @@ def test_connected_message_when_swiggy_answers_partly(session):
     )
     assert first["buttons"] == [("Match them now", "swiggy:link")]
     assert second["text"] == "Swiggy's addresses could not be read. Send /swiggy to choose one."
+
+
+# --------------------------------------------------
+# PICKS FROM SWIGGY
+# --------------------------------------------------
+
+
+def pasta_script(title="White sauce pasta"):
+    wanted = [
+        {"name": "Penne", "query": "penne pasta", "packs": None},
+        {"name": "Butter", "query": None, "packs": None},
+        {"name": "Cheese", "query": None, "packs": None},
+        {"name": "Milk", "query": None, "packs": None},
+        {"name": "Saffron", "query": None, "packs": None},
+    ]
+    shown = {"title": title, "items": wanted, "follow_ups": ["Make it for 4"]}
+    return [use([("show_products", shown)]), say("Here you go.")]
+
+
+async def test_picks_are_listed_with_add_all(client, api_swiggy, session, monkeypatch):
+    telegram_home(client, api_swiggy, session)
+    stock_pasta(api_swiggy["im"], monkeypatch)
+    deps, _ = make_deps(pasta_script(), gateway=api_swiggy["gateway"])
+    said, board = await chat.on_text(session, deps, private(ADMIN, "Pasta tonight?"), NOW)
+
+    assert said == chat.reply("Here you go.")
+    assert board["text"].splitlines() == [
+        "White sauce pasta",
+        "• Penne: Test Penne, 500 g · Rs 99.00",
+        "• Butter: Test Butter, 100 g · Rs 56.00",
+        "• Cheese: Test Cheese, 200 g · Rs 120.00 (out of stock)",
+        "• Milk: On this week's list",
+        "• Saffron: not found on Swiggy",
+    ]
+    ((label, data),) = board["buttons"]
+    assert label == "Add all 2 to the list"
+
+    tapped = await chat.on_button(session, deps, private(ADMIN), data, NOW)
+    assert tapped["answer"] == "Added 2 items to the list"
+    assert tapped["reply"]["text"].splitlines()[1:3] == [
+        "✓ Penne: Test Penne, 500 g · Rs 99.00",
+        "✓ Butter: Test Butter, 100 g · Rs 56.00",
+    ]
+    assert tapped["reply"]["buttons"] is None
+
+    # A newer board makes the old button stale
+    deps, _ = make_deps(pasta_script("Pasta again"), gateway=api_swiggy["gateway"])
+    await chat.on_text(session, deps, private(ADMIN, "And again?"), NOW)
+    stale = await chat.on_button(session, deps, private(ADMIN), data, NOW)
+    assert stale == {"answer": "A newer list of products replaced this one", "reply": None}

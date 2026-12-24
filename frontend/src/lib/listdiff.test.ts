@@ -15,6 +15,7 @@ function list(lines: [string, number][]): ShoppingList {
     last_week_paise: 0,
     note: null,
     proposals: [],
+    board: null,
   };
 }
 

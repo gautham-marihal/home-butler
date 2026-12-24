@@ -1,5 +1,6 @@
 import base64
 import logging
+from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -18,12 +19,12 @@ from home_butler.api.deps import (
     get_transcriber,
 )
 from home_butler.core.config import get_settings
-from home_butler.core.errors import NotReadyError
+from home_butler.core.errors import NotReadyError, TooManyRequestsError
 from home_butler.db.models import Member, WebLogin
 from home_butler.households.service import household_today
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.inputs.voice import MAX_BYTES
-from home_butler.swiggy import accounts, addresses, connect
+from home_butler.swiggy import accounts, addresses, connect, picks
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.web import auth, service
 
@@ -44,6 +45,11 @@ AUDIO_NAMES = {
     "audio/wav": "voice.wav",
     "audio/x-wav": "voice.wav",
 }
+
+
+# Web logins one caller may start in a while (each one saves a code)
+LOGIN_STARTS = 10
+LOGIN_WINDOW = timedelta(minutes=5)
 
 
 # --------------------------------------------------
@@ -115,12 +121,33 @@ def login_in_telegram(body: InitDataIn, session: SessionDep, now: NowDep, bot_to
     return signed_in(session, bot_token, user_id)
 
 
+def caller(request):
+    # Through the tunnel Cloudflare says who is calling; on this PC it is the address itself
+    given = request.headers.get("cf-connecting-ip")
+    if given:
+        return given[:64]
+    return request.client.host if request.client else ""
+
+
+def count_login_start(starts, who, now):
+    # At most LOGIN_STARTS per caller in LOGIN_WINDOW; callers with none left are dropped
+    since = now - LOGIN_WINDOW
+    for key in list(starts):
+        starts[key] = [t for t in starts[key] if t > since]
+        if not starts[key]:
+            del starts[key]
+    if len(starts.get(who, [])) >= LOGIN_STARTS:
+        raise TooManyRequestsError("Too many logins started; try again in a few minutes")
+    starts.setdefault(who, []).append(now)
+
+
 @router.post("/login/start")
 def login_start(request: Request, session: SessionDep, now: NowDep, bot_token: BotTokenDep):
     # In a browser: a one-time code to open in the bot
     username = getattr(request.app.state, "bot_username", None)
     if not username:
         raise NotReadyError("The Telegram bot is not running; start the backend with it")
+    count_login_start(request.app.state.login_starts, caller(request), now)
     code, expires_at = auth.start_login(session, now)
     return {
         "code": code,
@@ -173,6 +200,8 @@ def turn_out(session, member, turn, now):
         "proposals": shown["proposals"],
         "list": shown,
         "swiggy_setup_needed": turn["swiggy_needs"] is not None,  # opens the Swiggy panel
+        "picks_shown": turn["picks_shown"],  # a new board of Swiggy picks: show it
+        "follow_ups": turn["follow_ups"],  # the agent's suggestions, shown as buttons
     }
 
 
@@ -305,7 +334,41 @@ async def swiggy_address(
 
 
 # --------------------------------------------------
-# 4. DASHBOARD
+# 4. SWIGGY PICKS ON THE BOARD
+# --------------------------------------------------
+# Each answers with the whole list again (the board is in it), as /web/list does.
+
+
+def list_now(session, member, now):
+    return service.shopping_list(session, member.household_id, today_for(session, member, now))
+
+
+@router.post("/picks/add-all")
+def add_all_picks(member: MemberDep, session: SessionDep, now: NowDep):
+    picks.add_all(session, member.household_id, now)
+    return list_now(session, member, now)
+
+
+@router.post("/picks/{pick_id}/add")
+def add_pick(pick_id: int, member: MemberDep, session: SessionDep, now: NowDep):
+    picks.add_pick(session, member.household_id, pick_id, now)
+    return list_now(session, member, now)
+
+
+@router.delete("/picks/{pick_id}")
+def remove_pick(pick_id: int, member: MemberDep, session: SessionDep, now: NowDep):
+    picks.remove_pick(session, member.household_id, pick_id)
+    return list_now(session, member, now)
+
+
+@router.post("/board/close")
+def close_board(member: MemberDep, session: SessionDep, now: NowDep):
+    picks.close_board(session, member.household_id)
+    return list_now(session, member, now)
+
+
+# --------------------------------------------------
+# 5. DASHBOARD
 # --------------------------------------------------
 
 

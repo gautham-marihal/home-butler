@@ -46,8 +46,8 @@ def get_conversation(session, household_id, conversation_id):
 # --------------------------------------------------
 # 2. ONE TURN
 # --------------------------------------------------
-# run_turn returns {"conversation", "reply", "cut_short", "proposals"}; proposals are the
-# orders waiting for the household's Confirm.
+# run_turn returns {"conversation", "reply", "cut_short", "proposals", "swiggy_needs",
+# "picks_shown", "follow_ups"}; proposals are the orders waiting for the household's Confirm.
 
 
 async def run_turn(session, model, gateway, locks, household_id, text, conversation_id, now):
@@ -95,6 +95,8 @@ async def take_turn(session, model, gateway, conversation, text, now):
         "now": now,
         "today": today,
         "swiggy_needs": None,  # "login" or "address" when a tool found Swiggy not ready
+        "picks_shown": False,  # show_products put a new board of Swiggy picks up
+        "follow_ups": [],  # short things the household might say next, shown as chips
     }
     system = instructions(today, household.timezone)
 
@@ -128,13 +130,16 @@ def keep_item(conversation, item, now):
 
 
 def turn_result(session, ctx, conversation, reply, cut_short):
-    # swiggy_needs: the apps add a Connect Swiggy or Choose address button under the reply
+    # swiggy_needs: the apps add a Connect Swiggy or Choose address button under the reply.
+    # picks_shown: the web app turns to the board; the bot lists the picks.
     return {
         "conversation": conversation,
         "reply": reply,
         "cut_short": cut_short,
         "proposals": confirmations.pending(session, conversation.id),
         "swiggy_needs": ctx["swiggy_needs"],
+        "picks_shown": ctx["picks_shown"],
+        "follow_ups": ctx["follow_ups"],
     }
 
 

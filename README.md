@@ -83,7 +83,7 @@ The admin route `POST /api/households/{id}/swiggy/login` still works too. Swiggy
 
 The household talks to the agent in plain words ("we have 1 litre of milk left", "my parents are here this weekend", "order for the week, cash"). It runs in this backend on OpenAI's Responses API for now, behind a small provider-neutral interface (`agent/model.py`), so another provider is one more adapter.
 
-- **Tools, not guesses**: 20 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, cart, payment options, order status, order history). When a tool finds Swiggy not connected, logged out or without a delivery address, the bot adds a **Connect Swiggy** or **Choose address** button under the answer, and the page opens its Swiggy panel. Quantities, prices and totals always come from these tools.
+- **Tools, not guesses**: 23 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, products for a dish or a few things, adding them to the list or taking them off, cart, payment options, order status, order history). When a tool finds Swiggy not connected, logged out or without a delivery address, the bot adds a **Connect Swiggy** or **Choose address** button under the answer, and the page opens its Swiggy panel. Quantities, prices and totals always come from these tools.
 - **It cannot order**: `propose_order` only records a proposal (items, total, address, payment). The app shows it with Confirm and Decline; the household's tap calls `POST /api/households/{id}/agent/proposals/{pid}/confirm`, which places the order through the guarded checkout. A proposal is decided once (a double tap orders once); a newer cart withdraws it; the agent is told the outcome at the start of its next turn.
 - **Each tool call is its own change**: committed when it works, rolled back and returned to the model as an error when it doesn't. A turn stops after 12 model calls; one turn at a time per conversation.
 - **Nothing is kept at OpenAI**: requests use `store: false`; the conversation lives in our database and is sent each turn (reasoning comes back encrypted so it can be sent back too).
@@ -129,6 +129,7 @@ A React + TypeScript page served by the backend at `/app/`, with two tabs. It is
 - **Shop**: tap the mic and say what you need, or type it.
   - Before there is a list, the screen holds only the assistant (an animated orb), a greeting and the mic on a sound wave.
   - With a list, the screen splits: the list on the left as item cards grouped by category (one pick per item, quantities filled in), and the assistant's answer on the right.
+  - Ask for a dish or a few things ("What do I need for white sauce pasta?") and the left side shows **Swiggy products** for it: one card per thing, with the photo, size, price (MRP struck through when lower) and an **Add** button, plus **Add all**. Things already at home or on this week's list are greyed and tagged, with **Add anyway**; sold-out and not-found things say so. The answer stays one or two sentences, with up to three follow-up suggestions from the agent. Added products join the list under "For <dish>" and go into the next Swiggy cart; a toggle switches between the products and the list. The bot shows the same products as a short list with an **Add all** button.
   - Item names in the answer are linked to their cards. Pointing at a name lights up its card, and so does hearing it in the spoken reply. Items the last request added or changed are tagged **New** or **Updated**.
   - The bar along the bottom holds the totals (this week against last week), the mic and **Order this list**. The sound wave follows your voice while you speak and the reply while it plays.
   - The recording goes to the backend, which turns it into text (OpenAI, `TRANSCRIBE_MODEL`) and speaks the answer (ElevenLabs), like voice notes in the bot.
@@ -150,6 +151,13 @@ Telegram needs an HTTPS address for the Mini App. On a home PC that comes from a
 3. Put the `https://….trycloudflare.com` address it prints in `PUBLIC_URL` in `.env`, then restart the backend. The bot sets its menu button to `PUBLIC_URL/app/`.
 
 The address changes each time the tunnel starts. The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) answers only requests from this machine or its local network, never through the tunnel. Through the tunnel only `/web` (signed-in) and `/app` are open.
+
+Every answer carries security headers:
+- a Content Security Policy: the page runs only its own scripts and Telegram's Mini App script, shows photos only from Swiggy, and can be framed only by Telegram;
+- `nosniff`, `Referrer-Policy: no-referrer`, and a permissions policy that allows only the microphone;
+- `Cache-Control: no-store` on `/web` and `/auth`.
+
+A visitor can start at most 10 web logins in 5 minutes. Product photos are kept only when they come over https from Swiggy's servers.
 
 ## Project layout
 

@@ -5,7 +5,28 @@ export type Line = {
   detail: string | null;
   quantity: number | null; // packs; unknown when the pack size is not known yet
   price_paise: number | null;
+  pick_id?: number | null; // a Swiggy pick the household added: it can be taken off again
+  image_url?: string | null; // the product's photo, for added picks
 };
+
+// One Swiggy product on the board, for one thing the household asked about
+export type Pick = {
+  id: number;
+  wanted: string; // the thing asked for, e.g. "Butter"
+  state: "to_buy" | "at_home" | "on_list" | "not_found";
+  note: string | null; // e.g. "About 1 l at home"
+  name: string | null; // Swiggy's product name
+  brand: string | null;
+  size: string | null;
+  price_paise: number | null;
+  mrp_paise: number | null;
+  image_url: string | null;
+  in_stock: boolean;
+  quantity: number;
+  status: "suggested" | "added" | "ordered";
+};
+
+export type Board = { title: string; picks: Pick[] };
 
 export type Group = { category: string; lines: Line[] };
 
@@ -18,6 +39,7 @@ export type ShoppingList = {
   last_week_paise: number;
   note: string | null;
   proposals: Proposal[]; // orders waiting for the household's OK
+  board: Board | null; // Swiggy picks on show for what the household asked about
 };
 
 export type Proposal = { id: number; summary: string };
@@ -30,6 +52,8 @@ export type Turn = {
   heard?: string; // voice only: what was heard
   audio?: string | null; // voice only: the spoken reply as base64 MP3
   swiggy_setup_needed?: boolean; // a tool found Swiggy logged out or without an address
+  picks_shown?: boolean; // this answer put a new board of picks up
+  follow_ups?: string[]; // what the household might say next, from the assistant
 };
 
 export type OrderResult = {

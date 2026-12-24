@@ -15,7 +15,9 @@ from home_butler.db.models import (
 )
 from home_butler.households.service import get_household
 from home_butler.pantry.plan import build_plan
+from home_butler.pantry.units import amount_text
 from home_butler.spending.service import list_purchases, weekly_spending
+from home_butler.swiggy import picks
 
 # What the web app shows: the shopping list, the dashboard, and a chat turn.
 # Money is in paise (whole numbers); the page shows rupees.
@@ -30,18 +32,22 @@ RECENT_LIMIT = 10
 # 1. THE SHOPPING LIST
 # --------------------------------------------------
 # {"source": "cart" | "plan", "checkout_id", "groups": [{"category", "lines"}],
-#  "total_paise", "this_week_paise", "last_week_paise", "note", "proposals"}
-# The list is the cart while an order waits for the household's OK, otherwise the plan.
-# Each line: {"name", "detail", "quantity", "price_paise"}.
+#  "total_paise", "this_week_paise", "last_week_paise", "note", "proposals", "board"}
+# The list is the cart while an order waits for the household's OK, otherwise the plan
+# and the Swiggy picks the household added. "board" is the picks on show (or None).
+# Each line: {"name", "detail", "quantity", "price_paise", "pick_id", "image_url"};
+# pick_id is set on an added pick, which can be taken off the list.
 
 
-def amount_text(amount, unit):
-    # 2500 g -> "2.5 kg", 750 ml -> "750 ml", 6 pc -> "6 pc"
-    if unit == "g" and amount >= 1000:
-        return f"{amount / 1000:g} kg"
-    if unit == "ml" and amount >= 1000:
-        return f"{amount / 1000:g} l"
-    return f"{round(amount, 1):g} {unit}"
+def list_line(name, detail, quantity, price_paise, pick_id=None, image_url=None):
+    return {
+        "name": name,
+        "detail": detail,
+        "quantity": quantity,
+        "price_paise": price_paise,
+        "pick_id": pick_id,
+        "image_url": image_url,
+    }
 
 
 def grouped(lines_by_category):
@@ -89,14 +95,10 @@ def cart_list(session, checkout):
 
     by_category = defaultdict(list)
     for line in checkout.lines:
-        category = categories.get(line.get("item_id")) or OTHER
+        # Picks the household added keep their own group ("For white sauce pasta")
+        category = line.get("group") or categories.get(line.get("item_id")) or OTHER
         by_category[category].append(
-            {
-                "name": line["name"],
-                "detail": line.get("variant"),
-                "quantity": line["quantity"],
-                "price_paise": line.get("price_paise"),
-            }
+            list_line(line["name"], line.get("variant"), line["quantity"], line.get("price_paise"))
         )
     return grouped(by_category)
 
@@ -108,14 +110,30 @@ def plan_list(statuses):
         if line is None or line["order_amount"] <= 0:
             continue
         by_category[status["category"] or OTHER].append(
-            {
-                "name": status["name"],
-                "detail": amount_text(line["order_amount"], status["unit"]),
-                "quantity": line["packs"],
-                "price_paise": None,
-            }
+            list_line(
+                status["name"],
+                amount_text(line["order_amount"], status["unit"]),
+                line["packs"],
+                None,
+            )
         )
     return grouped(by_category)
+
+
+def added_groups(session, household_id):
+    # Swiggy picks the household added, grouped by what they were for, after the plan
+    by_title = defaultdict(list)
+    for pick in picks.waiting_picks(session, household_id):
+        price = pick.price_paise * pick.quantity if pick.price_paise is not None else None
+        by_title[picks.group_name(pick)].append(
+            list_line(
+                pick.name or pick.wanted, pick.size, pick.quantity, price, pick.id, pick.image_url
+            )
+        )
+    groups = []
+    for title, lines in by_title.items():
+        groups.append({"category": title, "lines": lines})
+    return groups
 
 
 def shopping_list(session, household_id, today):
@@ -128,6 +146,7 @@ def shopping_list(session, household_id, today):
         "this_week_paise": weeks[0]["total_paise"],
         "last_week_paise": weeks[1]["total_paise"],
         "note": None,
+        "board": picks.board(session, household_id),
     }
 
     proposals = pending_proposals(session, household_id)
@@ -144,8 +163,8 @@ def shopping_list(session, household_id, today):
         result["groups"] = plan_list(build_plan(session, household_id, today))
     except NotReadyError as exc:
         result["note"] = str(exc)
-        return result
-    if not result["groups"]:
+    result["groups"] += added_groups(session, household_id)
+    if not result["groups"] and result["note"] is None:
         result["note"] = "Nothing to buy right now, or I need to know more about your items"
     return result
 

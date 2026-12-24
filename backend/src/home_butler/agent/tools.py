@@ -6,15 +6,16 @@ from pydantic import ValidationError
 
 from home_butler.agent import confirmations
 from home_butler.api.schemas import HouseholdUpdate
-from home_butler.core.errors import NotFoundError
+from home_butler.core.errors import ConflictError, NotFoundError
 from home_butler.core.money import to_paise, to_rupees
+from home_butler.core.text import name_key
 from home_butler.db.models import CheckoutStatus, StockEventKind
 from home_butler.households import service as households
 from home_butler.pantry import items, profile
 from home_butler.pantry.estimates import apply_pack_answer, confirm_estimates
 from home_butler.pantry.plan import build_plan
 from home_butler.spending.service import list_purchases, weekly_spending
-from home_butler.swiggy import accounts, catalog, history
+from home_butler.swiggy import accounts, catalog, history, picks
 from home_butler.swiggy import cart as cart_service
 from home_butler.swiggy import checkout as checkout_service
 
@@ -22,8 +23,9 @@ from home_butler.swiggy import checkout as checkout_service
 # The maths (plan, rates, packs) stays in plain code; the model only asks for it.
 # No tool can place an order: propose_order only records a proposal for the household's tap.
 #
-# Every tool gets ctx {"session", "gateway", "household_id", "conversation_id", "now", "today"}
-# ("today" is the household's local date) and the model's arguments, and returns a dict.
+# Every tool gets ctx {"session", "gateway", "household_id", "conversation_id", "now", "today",
+# "swiggy_needs", "picks_shown"} ("today" is the household's local date) and the model's
+# arguments, and returns a dict.
 
 MAX_WEEKS = 52
 MAX_PURCHASES = 20
@@ -132,7 +134,10 @@ async def get_plan(ctx, args):
                 "needs_info": s["needs_info"],
             }
         )
-    return {"items": plan}
+    added = []
+    for pick in picks.waiting_picks(ctx["session"], ctx["household_id"]):
+        added.append({"name": pick.name or pick.wanted, "size": pick.size, "packs": pick.quantity})
+    return {"items": plan, "also_added_from_swiggy": added}
 
 
 async def add_item(ctx, args):
@@ -360,6 +365,109 @@ async def link_swiggy_product(ctx, args):
     return {"item": item.name, "product": product.name, "past_lines_now_counted": restocked}
 
 
+def picks_out(found):
+    out = []
+    for pick in found:
+        out.append(
+            {
+                "for": pick.wanted,
+                "product": pick.name,
+                "size": pick.size,
+                "price_rupees": rupees(pick.price_paise),
+                "in_stock": pick.in_stock,
+                "state": pick.state,
+                "note": pick.note,
+                "on_list": pick.added_at is not None,
+            }
+        )
+    return out
+
+
+MAX_FOLLOW_UPS = 3
+FOLLOW_UP_LENGTH = 40
+
+
+def follow_ups(given):
+    # The model's suggestions for what the household might say next, kept short
+    kept = []
+    for text in given or []:
+        text = " ".join(str(text).split())
+        if text and len(text) <= FOLLOW_UP_LENGTH and text not in kept:
+            kept.append(text)
+    return kept[:MAX_FOLLOW_UPS]
+
+
+async def show_products(ctx, args):
+    wanted = []
+    for thing in args["items"]:
+        wanted.append({"name": thing["name"], "query": thing["query"], "packs": thing["packs"]})
+    found = await picks.find_picks(
+        ctx["session"],
+        ctx["gateway"],
+        ctx["household_id"],
+        title=args["title"],
+        wanted=wanted,
+        now=ctx["now"],
+        today=ctx["today"],
+    )
+    ctx["picks_shown"] = True
+    ctx["follow_ups"] = follow_ups(args["follow_ups"])
+    return {
+        "title": found[0].title,
+        "picks": picks_out(found),
+        "next": "The app shows these as cards with photos and prices (in Telegram, as a list "
+        "under your reply). Answer in one or two short sentences: what is already at home or "
+        "on the list, and the to_buy picks by their `for` names exactly. No ingredient "
+        "list, recipe, prices or sizes unless they ask. They add picks with a tap, or ask you.",
+    }
+
+
+async def add_to_list(ctx, args):
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    if args["names"] is None:
+        added = picks.add_all(session, hid, ctx["now"])
+        return {"added": [p.name for p in added], "next": "They are bought with the next cart."}
+
+    board = picks.shown_picks(session, hid)
+    added = []
+    not_added = []
+    for name in args["names"]:
+        key = name_key(name)
+        pick = None
+        for shown in board:
+            if key in (name_key(shown.wanted), name_key(shown.name or "")):
+                pick = shown
+        if pick is None:
+            not_added.append({"name": name, "why": "Not on the board; use show_products first"})
+            continue
+        try:
+            picks.add_pick(session, hid, pick.id, ctx["now"])
+        except ValueError as exc:
+            not_added.append({"name": name, "why": str(exc)})
+            continue
+        added.append(pick.name)
+    return {"added": added, "not_added": not_added}
+
+
+async def remove_from_list(ctx, args):
+    removed = []
+    not_found = []
+    not_removed = []
+    for name in args["names"]:
+        pick = picks.find_waiting(ctx["session"], ctx["household_id"], name)
+        if pick is None:
+            not_found.append(name)
+            continue
+        try:
+            picks.remove_pick(ctx["session"], ctx["household_id"], pick.id)
+        except ConflictError as exc:
+            not_removed.append({"name": name, "why": str(exc)})
+            continue
+        removed.append(pick.name or pick.wanted)
+    return {"removed": removed, "not_on_list": not_found, "not_removed": not_removed}
+
+
 async def build_cart(ctx, args):
     # Fills the real Swiggy cart and reviews it; nothing is ordered
     lines = None
@@ -532,8 +640,10 @@ TOOLS = [
     },
     {
         "name": "add_item",
-        "description": "Start tracking a new item. Ask the household if the unit or per_person "
-        "is unclear.",
+        "description": "Start tracking a new item the household keeps at home and wants "
+        "Pantrio to watch over time. Only when they ask to track it. Not for a dish, a "
+        "recipe or things to buy now: that is show_products. Ask the household if the unit "
+        "or per_person is unclear.",
         "parameters": params(
             name=field("string", "Short name, e.g. Toor dal"),
             unit=field("string", f"How it is measured: {UNITS}"),
@@ -690,10 +800,73 @@ TOOLS = [
         "run": link_swiggy_product,
     },
     {
+        "name": "show_products",
+        "description": "Find Swiggy products for what the household asks about: what a dish or "
+        "meal needs, or a few things they want. One product per thing, shown on the app's board "
+        "as cards with photos; what is at home or already on the list is marked. It replaces "
+        "the last board and adds nothing to the list.",
+        "parameters": params(
+            title=field("string", "What it is for, short, e.g. White sauce pasta"),
+            items={
+                "type": "array",
+                "description": f"The things to buy, at most {picks.MAX_WANTED}",
+                "items": params(
+                    name=field("string", "The thing as a shopper buys it, short, e.g. Butter"),
+                    query=field(
+                        "string",
+                        "Search words when the name alone is vague, e.g. penne pasta; null "
+                        "to search by the name",
+                        null=True,
+                    ),
+                    packs=field(
+                        "integer",
+                        "Packs, only when the household said how many; else null",
+                        null=True,
+                    ),
+                ),
+            },
+            follow_ups={
+                "type": "array",
+                "description": f"Up to {MAX_FOLLOW_UPS} short things the household might say "
+                f"next about this, in their words, at most {FOLLOW_UP_LENGTH} characters, e.g. "
+                "Make it for 4; the app shows them as buttons. [] for none.",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": show_products,
+    },
+    {
+        "name": "add_to_list",
+        "description": "Put picks from the board on the household's list, only when they ask "
+        '("add them", "add the butter"). Added picks go into the next cart built from the '
+        "plan.",
+        "parameters": params(
+            names={
+                "type": ["array", "null"],
+                "description": "The picks to add, by their `for` names; null adds every to_buy "
+                "pick on the board",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": add_to_list,
+    },
+    {
+        "name": "remove_from_list",
+        "description": "Take Swiggy picks the household added off the list again.",
+        "parameters": params(
+            names={
+                "type": "array",
+                "description": "The picks, by their `for` or product names",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": remove_from_list,
+    },
+    {
         "name": "build_cart",
         "description": "Fill the household's Swiggy cart and get the bill to review. It "
-        "replaces whatever is in their Swiggy cart. With lines null it uses the plan; with "
-        "lines it uses exactly those. Nothing is ordered.",
+        "replaces whatever is in their Swiggy cart. With lines null it uses the plan and the "
+        "picks they added; with lines it uses exactly those. Nothing is ordered.",
         "parameters": params(
             cover_days=field("integer", COVER_DAYS, null=True),
             lines=CART_LINES,

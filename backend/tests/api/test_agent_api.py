@@ -7,7 +7,7 @@ from home_butler.swiggy.tools import SwiggyAuthError, SwiggyUnavailableError
 from tests.agent_fakes import FakeModel, last_output, outputs, say, use
 from tests.api.test_swiggy_api import make_home, ready_home
 from tests.conftest import TODAY
-from tests.swiggy_fakes import fake_swiggy
+from tests.swiggy_fakes import fake_swiggy, stock_pasta
 
 # The agent through the API, with the model replaced by the scripted FakeModel and Swiggy by
 # the fakes in tests/swiggy_fakes.py. Every model step, message and Swiggy answer is test input.
@@ -539,3 +539,63 @@ def test_not_connected(client):
     hid = make_home(client)
     (status,) = run_tools(client, hid, ("swiggy_status", {}))
     assert status["connected"] is False
+
+
+def test_products_for_a_dish_then_added_by_name(client, swiggy, monkeypatch):
+    hid, _ = ready_home(client, swiggy)
+    stock_pasta(swiggy["im"], monkeypatch)
+    wanted = [
+        {"name": "Penne", "query": "penne pasta", "packs": None},
+        {"name": "Butter", "query": None, "packs": 2},
+        {"name": "Cheese", "query": None, "packs": None},
+        {"name": "Milk", "query": None, "packs": None},
+    ]
+    shown, added, plan = run_tools(
+        client,
+        hid,
+        ("show_products", {"title": "White sauce pasta", "items": wanted, "follow_ups": []}),
+        ("add_to_list", {"names": ["butter", "Cheese", "Saffron"]}),
+        ("get_plan", {"cover_days": None}),
+    )
+    assert shown["title"] == "White sauce pasta"
+    assert [(p["for"], p["state"]) for p in shown["picks"]] == [
+        ("Penne", "to_buy"),
+        ("Butter", "to_buy"),
+        ("Cheese", "to_buy"),
+        ("Milk", "on_list"),  # the plan already buys milk
+    ]
+    assert shown["picks"][0]["price_rupees"] == 99.0
+    assert "one or two short sentences" in shown["next"]
+
+    assert added["added"] == ["Test Butter"]
+    assert added["not_added"] == [
+        {"name": "Cheese", "why": "Test Cheese is out of stock on Swiggy"},
+        {"name": "Saffron", "why": "Not on the board; use show_products first"},
+    ]
+    assert plan["also_added_from_swiggy"] == [{"name": "Test Butter", "size": "100 g", "packs": 2}]
+
+    everything, removed = run_tools(
+        client,
+        hid,
+        ("add_to_list", {"names": None}),
+        ("remove_from_list", {"names": ["Test Penne", "Rice"]}),
+    )
+    assert everything["added"] == ["Test Penne"]  # butter was added already; milk is planned
+    assert removed == {"removed": ["Test Penne"], "not_on_list": ["Rice"], "not_removed": []}
+
+
+def test_products_need_swiggy(client):
+    hid = make_home(client)
+    (answer,) = run_tools(
+        client,
+        hid,
+        (
+            "show_products",
+            {
+                "title": "Tea",
+                "items": [{"name": "Tea", "query": None, "packs": None}],
+                "follow_ups": [],
+            },
+        ),
+    )
+    assert answer["kind"] == "swiggy_not_connected"

@@ -8,14 +8,18 @@ export default function ListBoard({
   list,
   changes,
   lit,
+  busy = false,
+  onRemove,
 }: {
   list: ShoppingList;
   changes: Record<string, Change>;
   lit: string | null;
+  busy?: boolean;
+  onRemove?: (pickId: number) => void; // take an added Swiggy pick off the list
 }) {
   const count = list.groups.reduce((sum, group) => sum + group.lines.length, 0);
   return (
-    <section aria-labelledby="list-title" className="flex min-h-0 flex-col">
+    <section aria-labelledby="list-title" className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-baseline justify-between gap-3 pb-3">
         <h2 id="list-title" className="font-display text-2xl">
           {list.source === "cart" ? "Your Swiggy cart" : "This week's list"}
@@ -40,6 +44,8 @@ export default function ListBoard({
                   category={group.category}
                   change={changes[itemKey(line.name)]}
                   lit={lit === itemKey(line.name)}
+                  busy={busy}
+                  onRemove={onRemove}
                 />
               ))}
             </ul>

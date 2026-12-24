@@ -5,24 +5,37 @@ import Dock from "../components/Dock";
 import ListBoard from "../components/ListBoard";
 import type { MicState } from "../components/MicButton";
 import type { OrbState } from "../components/Orb";
+import PickBoard from "../components/PickBoard";
 import ReviewSheet from "../components/ReviewSheet";
 import {
+  addAllPicks,
+  addPick,
   checkPayment,
+  closeBoard,
   confirmProposal,
   declineProposal,
   explain,
   getList,
+  removePick,
   sendText,
   sendVoice,
 } from "../lib/api";
 import { playReply, type Playback } from "../lib/audio";
 import { changesBetween, listNames, markItems, spokenItem, type Change, type Piece } from "../lib/listdiff";
 import { canRecord, startRecording, type Recording } from "../lib/recorder";
-import type { OrderResult, Proposal, ShoppingList, Turn } from "../lib/types";
+import type { OrderResult, Pick, Proposal, ShoppingList, Turn } from "../lib/types";
 
-// The voice shopping page. You talk (or type); the assistant answers on the right and the
-// finished list sits on the left, on one screen. Nothing scrolls past: the list changes
-// in place, and the items it changed or names light up.
+// The voice shopping page. You talk (or type); the assistant answers briefly on the right
+// and the left shows what it is about: Swiggy products for what you asked (with photos,
+// Add and Add all), or the finished list. Nothing scrolls past: both change in place, and
+// the items the answer names light up. Only the very first screen is a big greeting.
+
+type View = "picks" | "list";
+
+// Every name the answer may point at: list items and the things on the board
+function namesOf(list: ShoppingList | null) {
+  return [...listNames(list), ...(list?.board?.picks.map((pick) => pick.wanted) ?? [])];
+}
 
 const NO_MIC = "The microphone is not available here. Type instead, or send a voice note to the bot.";
 const ORDER_WORDS = "Order this list"; // what the order button says for you
@@ -44,6 +57,8 @@ export default function Shop({
   const [changes, setChanges] = useState<Record<string, Change>>({});
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [said, setSaid] = useState<{ you: string; reply: string } | null>(null);
+  const [followUps, setFollowUps] = useState<string[]>([]);
+  const [view, setView] = useState<View>("list");
   const [voiceReply, setVoiceReply] = useState<string | null>(null);
   const [mic, setMic] = useState<MicState>("idle");
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -65,10 +80,16 @@ export default function Shop({
   const showList = useCallback((shown: ShoppingList) => {
     setList(shown);
     setProposals(shown.proposals);
+    if (!shown.board) setView("list");
   }, []);
 
   useEffect(() => {
-    getList().then(showList).catch(fail);
+    getList()
+      .then((shown) => {
+        showList(shown);
+        if (shown.board) setView("picks"); // products still on show from last time
+      })
+      .catch(fail);
   }, [fail, showList]);
 
   // Leaving the page (another tab): stop the reply and the microphone
@@ -81,10 +102,8 @@ export default function Shop({
     };
   }, []);
 
-  const pieces = useMemo(
-    () => (said ? markItems(said.reply, listNames(list)) : null),
-    [said, list],
-  );
+  const names = useMemo(() => namesOf(list), [list]);
+  const pieces = useMemo(() => (said ? markItems(said.reply, names) : null), [said, names]);
 
   function speak(base64: string, replyPieces: Piece[], text: string) {
     audioRef.current?.pause();
@@ -115,11 +134,14 @@ export default function Shop({
       setReviewOpen(true);
     }
     setSaid({ you, reply: turn.reply });
+    setFollowUps(turn.follow_ups ?? []);
+    if (turn.picks_shown && turn.list.board) setView("picks");
+    else if (!turn.list.board) setView("list");
     setVoiceReply(turn.audio ?? null);
     if (turn.swiggy_setup_needed) onSwiggyNeeded?.();
     // Not when the page was left while the answer was on its way
     if (turn.audio && mounted.current) {
-      speak(turn.audio, markItems(turn.reply, listNames(turn.list)), turn.reply);
+      speak(turn.audio, markItems(turn.reply, namesOf(turn.list)), turn.reply);
     }
   }
 
@@ -192,6 +214,27 @@ export default function Shop({
     if (text && (await say(text))) setTyped("");
   }
 
+  // Add, Add all, take off and close on the board: each answers with the whole list
+  async function changeList(change: () => Promise<ShoppingList>) {
+    setError("");
+    setBusy(true);
+    try {
+      const shown = await change();
+      setChanges(changesBetween(list, shown));
+      showList(shown);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const onAddPick = (pick: Pick) => changeList(() => addPick(pick.id));
+  const onRemovePick = (pick: Pick) => changeList(() => removePick(pick.id));
+  const onRemoveLine = (pickId: number) => changeList(() => removePick(pickId));
+  const onAddAll = () => changeList(addAllPicks);
+  const onCloseBoard = () => changeList(closeBoard);
+
   async function settle(proposal: Proposal, confirm: boolean) {
     setError("");
     setBusy(true);
@@ -229,6 +272,11 @@ export default function Shop({
   const closeReview = useCallback(() => setReviewOpen(false), []);
 
   const hasItems = Boolean(list && list.groups.length > 0);
+  const board = list?.board ?? null;
+  const itemCount = (list?.groups ?? []).reduce((sum, group) => sum + group.lines.length, 0);
+  // The big greeting only until something is asked or there is something to show
+  const firstScreen = !said && !hasItems && !board;
+  const showing: View = board && view === "picks" ? "picks" : "list";
   const firstName = name.split(" ")[0] || "there";
   const orb: OrbState = mic !== "idle" ? mic : speaking ? "speaking" : "idle";
   const status =
@@ -236,9 +284,7 @@ export default function Shop({
       ? "Listening… tap the mic again to send"
       : mic === "thinking"
         ? "Thinking…"
-        : said?.you
-          ? `You said “${said.you}”`
-          : "";
+        : "";
   const greeting = hasItems
     ? `Hi ${firstName}. This week's list is ready. Tell me what to change, or say “order it”.`
     : `Hi ${firstName}. What do we need this week?`;
@@ -248,10 +294,14 @@ export default function Shop({
       centered={centered}
       orb={orb}
       status={status}
+      you={said?.you || null}
       greeting={greeting}
-      pieces={pieces}
+      reply={said?.reply ?? null}
+      names={names}
       lit={pointed ?? spoken}
       onPoint={setPointed}
+      followUps={followUps}
+      onFollowUp={(text) => void say(text)}
       canReplay={Boolean(voiceReply) && !speaking}
       onReplay={() => voiceReply && pieces && said && speak(voiceReply, pieces, said.reply)}
       error={error}
@@ -262,13 +312,60 @@ export default function Shop({
     />
   );
 
+  const lit = pointed ?? spoken;
+  const left =
+    list && board && showing === "picks" ? (
+      <PickBoard
+        board={board}
+        lit={lit}
+        busy={busy}
+        onAdd={onAddPick}
+        onRemove={onRemovePick}
+        onAddAll={onAddAll}
+        onClose={onCloseBoard}
+      />
+    ) : list && hasItems ? (
+      <ListBoard list={list} changes={changes} lit={lit} busy={busy} onRemove={onRemoveLine} />
+    ) : (
+      <div className="grid min-h-40 flex-1 place-items-center rounded-2xl border border-dashed border-line p-6 text-center">
+        <div className="space-y-1">
+          <p className="font-display text-xl">Nothing on your list yet</p>
+          <p className="text-sm text-hint">{list?.note ?? "Ask for a dish, or tell me what ran out."}</p>
+        </div>
+      </div>
+    );
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {hasItems && list ? (
-        <div className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-rows-[minmax(0,auto)_minmax(0,1fr)] gap-4 px-4 pt-3 lg:grid-cols-[minmax(0,1fr)_380px] lg:grid-rows-1 lg:gap-8 lg:px-8 lg:pt-6">
-          <aside className="max-h-[30dvh] min-h-0 lg:order-2 lg:max-h-none lg:pb-6">{panel(false)}</aside>
-          <div className="min-h-0 lg:order-1">
-            <ListBoard list={list} changes={changes} lit={pointed ?? spoken} />
+      {list && !firstScreen ? (
+        <div className="mx-auto grid min-h-0 w-full max-w-7xl flex-1 grid-rows-[minmax(0,auto)_minmax(0,1fr)] gap-3 px-3 pt-3 sm:px-4 lg:grid-cols-[minmax(0,1fr)_400px] lg:grid-rows-1 lg:gap-8 lg:px-8 lg:pt-6">
+          <aside className="max-h-[34dvh] min-h-0 lg:order-2 lg:max-h-none lg:pb-6">{panel(false)}</aside>
+          <div className="flex min-h-0 flex-col gap-3 lg:order-1">
+            {board && (
+              <div role="group" aria-label="Show" className="flex w-fit max-w-full shrink-0 rounded-full bg-card p-1 shadow-sm ring-1 ring-line">
+                <button
+                  type="button"
+                  aria-pressed={showing === "picks"}
+                  onClick={() => setView("picks")}
+                  className={`truncate rounded-full px-3.5 py-1.5 text-sm font-semibold transition ${
+                    showing === "picks" ? "bg-ink text-card" : "text-hint hover:text-ink"
+                  }`}
+                >
+                  {board.title}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={showing === "list"}
+                  onClick={() => setView("list")}
+                  className={`shrink-0 rounded-full px-3.5 py-1.5 text-sm font-semibold transition ${
+                    showing === "list" ? "bg-ink text-card" : "text-hint hover:text-ink"
+                  }`}
+                >
+                  Your list · {itemCount}
+                </button>
+              </div>
+            )}
+            <div className="flex min-h-0 flex-1 flex-col">{left}</div>
           </div>
         </div>
       ) : (

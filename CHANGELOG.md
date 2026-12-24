@@ -58,12 +58,27 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
   - a **Connect Swiggy** (or **Choose address**) button under any answer whose tool found Swiggy not connected, logged out or without an address;
   - both say when the login works only on the computer that runs Pantrio (a `localhost` redirect).
 - Migration `0006`: `swiggy_login.telegram_chat_id`, the chat to tell when a login finishes.
+- Swiggy products for a dish or a few things (`swiggy/picks.py`):
+  - agent tools `show_products`, `add_to_list` and `remove_from_list` (23 tools now); the prompt keeps those answers to one or two sentences;
+  - the Shop page shows them as product cards with photos (Swiggy's own image links, resized to 400 px), **Add**, **Add all**, at-home and on-the-list tags, and follow-up chips the agent suggests;
+  - web routes `POST /web/picks/add-all`, `POST /web/picks/{id}/add`, `DELETE /web/picks/{id}`, `POST /web/board/close`;
+  - added products go into the next Swiggy cart (quantities merged with the plan's) and show on the list under "For <dish>" with a **Remove** button;
+  - the bot lists the same products with an **Add all** button.
+- Migration `0007`: `swiggy_pick`, the products shown and added.
 
 ### Fixed
 - Web list: a reviewed Swiggy cart shows only while its order waits for an OK (an old, never-ordered cart hid the current plan); `/web/list` includes the household's pending orders.
 - Web app: automatic sign-in again inside Telegram after a session expires; no regex lookbehind (crashed Safari before 16.4); the microphone and spoken reply stop when leaving the Shop tab; a waiting UPI payment stays reachable; Confirm errors show in the review; unique card keys; payment links only over https.
 
+### Security
+- Security headers on every answer: a Content Security Policy (own scripts plus Telegram's, photos only from Swiggy, framed only by Telegram), `nosniff`, `no-referrer`, a microphone-only permissions policy, and `no-store` on `/web` and `/auth`.
+- `/web/login/start` allows 10 starts per visitor in 5 minutes (429 after that).
+- Product photos only from Swiggy's own servers over https.
+- A caller's `X-Request-ID` is kept only when it is short and plain (it goes in the logs).
+- A Swiggy pick can't be taken off the list while its cart waits for Confirm or its order is being placed or paid (it would still have been ordered).
+
 ### Changed
+- Shop page: the assistant's answer sits in a panel on the right with the question, the answer, follow-up chips and the typing box; long answers show as paragraphs and lists. The first screen (orb and greeting) shows only before anything was said.
 - On phones, the web app's header shows only the orb, and the Swiggy button is a short "Swiggy" with a dot, so nothing is cut off.
 - The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) now answers only requests from this machine or its local network; anything through a proxy or tunnel gets 404.
 - New frontend dependencies: `react`, `react-dom`, `recharts` (with `react-is`). Build and test tools: Vite, TypeScript 6.0 (typescript-eslint does not support 7 yet), Tailwind CSS, Vitest with jsdom and Testing Library, ESLint. Pinned in `frontend/package-lock.json`.

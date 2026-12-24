@@ -371,6 +371,52 @@ class SwiggyCheckout(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
 
 
+class PickState(StrEnum):
+    TO_BUY = "to_buy"  # not at home: a product to add
+    AT_HOME = "at_home"  # the pantry has some
+    ON_LIST = "on_list"  # the week's plan already buys it
+    NOT_FOUND = "not_found"  # Swiggy had nothing for it
+
+
+# One Swiggy product shown on the board for something the household asked about
+# ("what do I need for white sauce pasta?"): one row per thing wanted. Tapping Add puts it
+# on the list (added_at); the next cart includes it (checkout_id) and once that order is
+# placed it is bought. Only the newest board is shown; rows never added are dropped with it.
+class SwiggyPick(Base):
+    __tablename__ = "swiggy_pick"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(120))  # what was asked, e.g. "White sauce pasta"
+    wanted: Mapped[str] = mapped_column(String(120))  # the thing needed, e.g. "Butter"
+    state: Mapped[PickState] = mapped_column(_enum(PickState))
+    note: Mapped[str | None] = mapped_column(String(120))  # e.g. "About 1 l at home"
+    item_id: Mapped[int | None] = mapped_column(
+        ForeignKey("item.id", ondelete="SET NULL"), index=True
+    )
+    spin_id: Mapped[str | None] = mapped_column(String(100))
+    sku_id: Mapped[str | None] = mapped_column(String(100))
+    name: Mapped[str | None] = mapped_column(String(200))  # Swiggy's product name
+    brand: Mapped[str | None] = mapped_column(String(120))
+    size: Mapped[str | None] = mapped_column(String(60))  # Swiggy's text, e.g. "500 g"
+    pack_amount: Mapped[float | None]  # base units of the item in one pack, when known
+    price_paise: Mapped[int | None]
+    mrp_paise: Mapped[int | None]
+    image_url: Mapped[str | None] = mapped_column(String(500))
+    in_stock: Mapped[bool] = mapped_column(default=False, server_default=false())
+    quantity: Mapped[int] = mapped_column(default=1, server_default="1")  # packs
+    shown: Mapped[bool] = mapped_column(default=True, server_default=true())
+    added_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    checkout_id: Mapped[int | None] = mapped_column(
+        ForeignKey("swiggy_checkout.id", ondelete="SET NULL"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+    checkout: Mapped[SwiggyCheckout | None] = relationship()
+
+
 # --------------------------------------------------
 # 5. AGENT TABLES
 # --------------------------------------------------

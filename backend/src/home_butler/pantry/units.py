@@ -60,3 +60,17 @@ def to_base(amount, unit):
 
     base, factor = UNITS[key]
     return {"amount": amount * factor, "unit": base}
+
+
+# --------------------------------------------------
+# 3. AMOUNTS AS PEOPLE READ THEM
+# --------------------------------------------------
+
+
+def amount_text(amount, unit):
+    # 2500 g -> "2.5 kg", 750 ml -> "750 ml", 6 pc -> "6 pc"
+    if unit == "g" and amount >= 1000:
+        return f"{amount / 1000:g} kg"
+    if unit == "ml" and amount >= 1000:
+        return f"{amount / 1000:g} l"
+    return f"{round(amount, 1):g} {unit}"

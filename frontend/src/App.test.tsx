@@ -16,6 +16,7 @@ const LIST = {
   last_week_paise: 0,
   note: null,
   proposals: [],
+  board: null,
 };
 
 describe("App inside Telegram", () => {

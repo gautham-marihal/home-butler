@@ -4,11 +4,12 @@ import math
 
 from sqlalchemy import select, update
 
-from home_butler.core.errors import ConflictError, NotFoundError
+from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.db.models import CheckoutStatus, SwiggyCheckout
 from home_butler.pantry.plan import build_plan
 from home_butler.swiggy.accounts import get_account, instamart, require_address
 from home_butler.swiggy.catalog import money, preferred_products
+from home_butler.swiggy.picks import group_name, waiting_picks
 from home_butler.swiggy.tools import SwiggyToolError
 
 # Building the Swiggy cart from the plan and showing it for review.
@@ -79,6 +80,22 @@ def plan_lines(session, household_id, today, cover_days):
     return planned, not_linked
 
 
+def add_picks_to_items(added, items, by_spin):
+    # The added picks join the cart; a product the plan already buys gets more packs
+    for pick in added:
+        if pick.spin_id in by_spin:
+            for item in items:
+                if item["spinId"] == pick.spin_id:
+                    item["quantity"] += pick.quantity
+            continue
+        items.append({"spinId": pick.spin_id, "skuId": pick.sku_id, "quantity": pick.quantity})
+        by_spin[pick.spin_id] = {
+            "item_id": pick.item_id,
+            "pack_amount": pick.pack_amount,
+            "group": group_name(pick),
+        }
+
+
 # --------------------------------------------------
 # 3. READ THE CART SWIGGY SHOWS
 # --------------------------------------------------
@@ -142,6 +159,7 @@ def review_lines(cart, by_spin):
                 "price_paise": money(line.get("discountedFinalPrice")),
                 "item_id": planned["item_id"] if planned else None,
                 "pack_amount": planned["pack_amount"] if planned else None,
+                "group": planned.get("group") if planned else None,
             }
         )
     return lines
@@ -162,13 +180,21 @@ async def build_cart(session, gateway, household_id, now, today, lines=None, cov
     not_linked = []
     by_spin = {}
     items = []
+    added = []  # Swiggy picks the household added to the list
     if lines is None:
-        planned, not_linked = plan_lines(session, household_id, today, cover_days)
+        added = waiting_picks(session, household_id)
+        try:
+            planned, not_linked = plan_lines(session, household_id, today, cover_days)
+        except NotReadyError:
+            if not added:
+                raise
+            planned = []  # no plan yet: the cart is just what they added
         for line in planned:
             items.append(
                 {"spinId": line["spin_id"], "skuId": line["sku_id"], "quantity": line["quantity"]}
             )
             by_spin[line["spin_id"]] = line
+        add_picks_to_items(added, items, by_spin)
     else:
         for line in lines:
             if line["quantity"] < 1:
@@ -230,6 +256,9 @@ async def build_cart(session, gateway, household_id, now, today, lines=None, cov
         updated_at=now,
     )
     session.add(checkout)
+    session.flush()
+    for pick in added:
+        pick.checkout_id = checkout.id  # bought once this cart's order is placed
     session.flush()
 
     bill_rows = []
