@@ -10,13 +10,12 @@ from home_butler.db.models import (
     Purchase,
     PurchaseLine,
     PurchaseSource,
-    StockEvent,
-    StockEventKind,
     SwiggyProduct,
 )
 from home_butler.pantry.items import get_item, in_item_unit
+from home_butler.pantry.packs import parse_pack
+from home_butler.spending.service import restock_past_lines as restock_lines
 from home_butler.swiggy.accounts import get_account, instamart, require_address
-from home_butler.swiggy.packs import parse_pack
 
 SWIGGY_IMAGES = "https://media-assets.swiggy.com/swiggy/image/upload/"
 CARD_IMAGE = "fl_lossy,f_auto,q_auto,w_400/"  # 400 px wide: sharp on a phone's card
@@ -102,6 +101,17 @@ async def search(session, gateway, item_id, query, now):
     return product_choices(result["data"])
 
 
+async def find_choices(session, gateway, household_id, queries, now):
+    # Products for several things (Swiggy searches one at a time); one list per query
+    address_id = require_address(get_account(session, household_id))
+    found = []
+    async with instamart(session, gateway, household_id, now=now) as im:
+        for query in queries:
+            result = await im.call("search_products", {"query": query, "addressId": address_id})
+            found.append(product_choices(result["data"]))
+    return found
+
+
 async def go_to_items(session, gateway, household_id, now):
     # What the household orders often on Swiggy: one call instead of many searches
     address_id = require_address(get_account(session, household_id))
@@ -164,38 +174,14 @@ def link_product(session, item_id, name, pack_amount, pack_unit, spin_id=None, s
 
 def restock_past_lines(session, product):
     # Swiggy lines bought before the link now count for the item (usage learns from them)
-    lines = session.scalars(
-        select(PurchaseLine)
-        .join(Purchase)
-        .where(
-            Purchase.household_id == product.household_id,
-            Purchase.source == PurchaseSource.SWIGGY,
-            PurchaseLine.item_id.is_(None),
-            PurchaseLine.packs.is_not(None),
-        )
+    return restock_lines(
+        session,
+        product.household_id,
+        PurchaseSource.SWIGGY,
+        product.name_key,
+        product.item,
+        product.pack_amount,
     )
-
-    count = 0
-    for line in lines:
-        if name_key(line.description) != product.name_key or line.packs is None:
-            continue
-        amount = line.packs * product.pack_amount
-        line.item_id = product.item_id
-        line.category = line.category or product.item.category
-        line.amount = amount
-        line.stock_events.append(
-            StockEvent(
-                item=product.item,
-                kind=StockEventKind.RESTOCK,
-                day=line.purchase.bought_on,
-                amount=amount,
-                source=PurchaseSource.SWIGGY.value,
-            )
-        )
-        count += 1
-
-    session.flush()
-    return count
 
 
 def unlink_product(session, product_id):
@@ -224,6 +210,14 @@ def preferred_products(session, household_id):
     by_item = {}
     for product in products:
         by_item[product.item_id] = product
+    return by_item
+
+
+def preferred_ids(session, household_id):
+    # Item id -> the spin id its boards and carts use
+    by_item = {}
+    for item_id, product in preferred_products(session, household_id).items():
+        by_item[item_id] = product.spin_id
     return by_item
 
 

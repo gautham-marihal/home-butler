@@ -1,14 +1,21 @@
-import type { OrderResult } from "../lib/types";
+import type { OrderResult, StoreKey } from "../lib/types";
+import { AlertIcon, CheckIcon } from "./Icons";
 
-// What happened after Confirm: placed, waiting for a UPI payment, or a problem
+// What happened after Confirm: placed, waiting for a UPI payment (Swiggy), or a problem.
+// The store's own words are shown as they came.
 
-const TITLES: Record<string, string> = {
-  placed: "Order placed",
-  awaiting_payment: "Waiting for your payment",
-  placing: "Sent to Swiggy",
-  failed: "Swiggy did not place the order",
-  unknown: "Not sure it went through",
-};
+const STORE_NAMES: Record<StoreKey, string> = { swiggy: "Swiggy", zepto: "Zepto" };
+
+function title(status: string, store: string) {
+  const titles: Record<string, string> = {
+    placed: "Order placed",
+    awaiting_payment: "Waiting for your payment",
+    placing: `Sent to ${store}`,
+    failed: `${store} did not place the order`,
+    unknown: "Not sure it went through",
+  };
+  return titles[status] ?? status;
+}
 
 export default function OrderStatus({
   order,
@@ -19,17 +26,18 @@ export default function OrderStatus({
   busy: boolean;
   onCheckPayment: () => void;
 }) {
+  const store = STORE_NAMES[order.store] ?? "the store";
   const waiting = order.status === "awaiting_payment";
   const problem = order.status === "failed" || order.status === "unknown";
   return (
     <div aria-live="polite">
-      <p className={`font-semibold ${problem ? "text-danger" : "text-link"}`}>
-        {problem ? "⚠ " : "✓ "}
-        {TITLES[order.status] ?? order.status}
+      <p className={`flex items-center gap-1.5 font-semibold ${problem ? "text-danger" : "text-link"}`}>
+        {problem ? <AlertIcon className="size-4" /> : <CheckIcon className="size-4" />}
+        {title(order.status, store)}
       </p>
       {order.message && <p className="mt-1 text-sm">{order.message}</p>}
       {order.status === "unknown" && (
-        <p className="mt-1 text-sm text-hint">Check the Swiggy app before ordering again.</p>
+        <p className="mt-1 text-sm text-hint">Check the {store} app before ordering again.</p>
       )}
       {waiting && (
         <div className="mt-4 flex flex-wrap gap-3">

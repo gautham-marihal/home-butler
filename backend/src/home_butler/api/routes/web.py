@@ -1,7 +1,7 @@
 import base64
 import logging
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel, Field
@@ -12,21 +12,29 @@ from home_butler.agent.model import AgentBusyError, AgentNotReadyError, AgentUna
 from home_butler.api.deps import (
     AgentLocksDep,
     AgentModelDep,
+    DishPhotosDep,
     NowDep,
     SessionDep,
     SwiggyDep,
+    ZeptoDep,
     get_speaker,
     get_transcriber,
 )
 from home_butler.core.config import get_settings
 from home_butler.core.errors import NotReadyError, TooManyRequestsError
 from home_butler.db.models import Member, WebLogin
-from home_butler.households.service import household_today
+from home_butler.households.service import household_today, phone_label, set_phone, set_store
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.inputs.voice import MAX_BYTES
-from home_butler.swiggy import accounts, addresses, connect, picks
+from home_butler.meals import dishes, photos
+from home_butler.shopping import picks, preview
+from home_butler.swiggy import accounts, addresses, connect
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.web import auth, service
+from home_butler.zepto import accounts as zepto_accounts
+from home_butler.zepto import addresses as zepto_addresses
+from home_butler.zepto import connect as zepto_connect
+from home_butler.zepto import history as zepto_history
 
 # The web app's own API (voice shopping page and dashboard), open through the tunnel.
 # Everything except signing in needs "Authorization: Bearer <session>", and only ever
@@ -103,8 +111,38 @@ class TextIn(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+class StoreIn(BaseModel):
+    store: Literal["swiggy", "zepto"]  # households/service.py STORES
+
+
+class PhoneIn(BaseModel):
+    phone: str = Field(min_length=1, max_length=20)
+
+
+class PacksIn(BaseModel):
+    packs: int
+
+
 class AddressIn(BaseModel):
     address_id: str = Field(min_length=1, max_length=200)
+
+
+class PeopleIn(BaseModel):
+    people: int
+
+
+class DishIdsIn(BaseModel):
+    dish_ids: list[int] = Field(min_length=1, max_length=20)
+
+
+class UsedIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    amount: float = Field(ge=0)
+    unit: str = Field(min_length=1, max_length=20)
+
+
+class CookedIn(BaseModel):
+    used: list[UsedIn] = Field(default_factory=list, max_length=25)
 
 
 def signed_in(session, bot_token, user_id):
@@ -174,7 +212,22 @@ def me(member: MemberDep, request: Request):
         "name": member.name,
         "household": member.household.name,
         "bot_username": getattr(request.app.state, "bot_username", None),
+        "store": member.household.store,
     }
+
+
+@router.put("/store")
+def choose_store(body: StoreIn, member: MemberDep, session: SessionDep):
+    # The store orders go to (the menu at the top of the page)
+    household = set_store(session, member.household_id, body.store)
+    return {"store": household.store}
+
+
+@router.put("/phone")
+def save_phone(body: PhoneIn, member: MemberDep, session: SessionDep):
+    # The phone number on order previews, saved once for the household
+    household = set_phone(session, member.household_id, body.phone)
+    return {"phone": phone_label(household.phone)}
 
 
 # --------------------------------------------------
@@ -200,7 +253,9 @@ def turn_out(session, member, turn, now):
         "proposals": shown["proposals"],
         "list": shown,
         "swiggy_setup_needed": turn["swiggy_needs"] is not None,  # opens the Swiggy panel
-        "picks_shown": turn["picks_shown"],  # a new board of Swiggy picks: show it
+        "zepto_setup_needed": turn["zepto_needs"] is not None,  # opens the Zepto panel
+        "picks_shown": turn["picks_shown"],  # a new board of store picks: show it
+        "dishes_shown": turn["dishes_shown"],  # new dish ideas: show them
         "follow_ups": turn["follow_ups"],  # the agent's suggestions, shown as buttons
     }
 
@@ -212,10 +267,12 @@ async def send_text(
     session: SessionDep,
     now: NowDep,
     swiggy: SwiggyDep,
+    zepto: ZeptoDep,
     model: AgentModelDep,
     locks: AgentLocksDep,
 ):
-    turn = await service.web_turn(session, model, swiggy, locks, member, body.text, now)
+    gateways = {"swiggy": swiggy, "zepto": zepto}
+    turn = await service.web_turn(session, model, gateways, locks, member, body.text, now)
     return turn_out(session, member, turn, now)
 
 
@@ -226,6 +283,7 @@ async def send_voice(
     session: SessionDep,
     now: NowDep,
     swiggy: SwiggyDep,
+    zepto: ZeptoDep,
     model: AgentModelDep,
     locks: AgentLocksDep,
     transcribe: TranscriberDep,
@@ -244,7 +302,8 @@ async def send_voice(
     if not heard:
         raise ValueError("I could not hear any words; try again a little closer")
 
-    turn = await service.web_turn(session, model, swiggy, locks, member, heard, now)
+    gateways = {"swiggy": swiggy, "zepto": zepto}
+    turn = await service.web_turn(session, model, gateways, locks, member, heard, now)
     result = turn_out(session, member, turn, now)
     result["heard"] = heard
     result["audio"] = await spoken(speak, turn["reply"])
@@ -264,22 +323,44 @@ async def spoken(speak, text):
 
 
 def order_out(proposal, outcome):
+    # A Swiggy checkout or a Zepto order; Zepto has no payment link (cash on delivery)
     checkout = outcome["checkout"]
     return {
         "proposal_status": proposal.status,
+        "store": proposal.store,
         "checkout_id": checkout.id,
         "status": checkout.status,
         "message": outcome["message"] or checkout.message,
-        "payment_url": checkout.payment_url,
+        "payment_url": getattr(checkout, "payment_url", None),
     }
+
+
+@router.get("/proposals/{proposal_id}/preview")
+async def order_preview(
+    proposal_id: int,
+    member: MemberDep,
+    session: SessionDep,
+    now: NowDep,
+    swiggy: SwiggyDep,
+    zepto: ZeptoDep,
+):
+    # The order preview page: items, prices, the store's bill, and who and where it goes to
+    gateways = {"swiggy": swiggy, "zepto": zepto}
+    return await preview.order_preview(session, gateways, member.household_id, proposal_id, now)
 
 
 @router.post("/proposals/{proposal_id}/confirm")
 async def confirm(
-    proposal_id: int, member: MemberDep, session: SessionDep, now: NowDep, swiggy: SwiggyDep
+    proposal_id: int,
+    member: MemberDep,
+    session: SessionDep,
+    now: NowDep,
+    swiggy: SwiggyDep,
+    zepto: ZeptoDep,
 ):
+    gateways = {"swiggy": swiggy, "zepto": zepto}
     proposal, outcome = await confirmations.confirm(
-        session, swiggy, member.household_id, proposal_id, now
+        session, gateways, member.household_id, proposal_id, now
     )
     return order_out(proposal, outcome)
 
@@ -334,7 +415,49 @@ async def swiggy_address(
 
 
 # --------------------------------------------------
-# 4. SWIGGY PICKS ON THE BOARD
+# 3b. CONNECTING ZEPTO
+# --------------------------------------------------
+# The login runs on Zepto's page; the page polls /web/zepto until it says connected.
+# The callback chooses a single address by itself.
+
+
+@router.get("/zepto")
+def zepto_status(member: MemberDep, session: SessionDep, zepto: ZeptoDep):
+    return zepto_connect.status(session, zepto, member.household_id)
+
+
+@router.post("/zepto/login")
+async def zepto_login(member: MemberDep, session: SessionDep, now: NowDep, zepto: ZeptoDep):
+    url = await zepto_accounts.start_login(session, zepto, member.household_id, now=now)
+    return {"login_url": url}
+
+
+@router.post("/zepto/import-orders")
+async def zepto_import_orders(member: MemberDep, session: SessionDep, now: NowDep, zepto: ZeptoDep):
+    # Past Zepto orders into spending; each run reads up to 20 new ones
+    summary = await zepto_history.import_orders(session, zepto, member.household_id, now=now)
+    session.commit()
+    return zepto_history.summary_out(summary)
+
+
+@router.get("/zepto/addresses")
+async def zepto_address_list(member: MemberDep, session: SessionDep, now: NowDep, zepto: ZeptoDep):
+    # "line" is shown so they can choose; only the id and label are kept
+    return await zepto_addresses.list_addresses(session, zepto, member.household_id, now=now)
+
+
+@router.put("/zepto/address")
+async def zepto_address(
+    body: AddressIn, member: MemberDep, session: SessionDep, now: NowDep, zepto: ZeptoDep
+):
+    await zepto_addresses.choose_address(
+        session, zepto, member.household_id, body.address_id, now=now
+    )
+    return zepto_connect.status(session, zepto, member.household_id)
+
+
+# --------------------------------------------------
+# 4. STORE PICKS ON THE BOARD AND THE LIST
 # --------------------------------------------------
 # Each answers with the whole list again (the board is in it), as /web/list does.
 
@@ -355,6 +478,12 @@ def add_pick(pick_id: int, member: MemberDep, session: SessionDep, now: NowDep):
     return list_now(session, member, now)
 
 
+@router.put("/picks/{pick_id}/packs")
+def set_packs(pick_id: int, body: PacksIn, member: MemberDep, session: SessionDep, now: NowDep):
+    picks.set_packs(session, member.household_id, pick_id, body.packs)
+    return list_now(session, member, now)
+
+
 @router.delete("/picks/{pick_id}")
 def remove_pick(pick_id: int, member: MemberDep, session: SessionDep, now: NowDep):
     picks.remove_pick(session, member.household_id, pick_id)
@@ -368,7 +497,112 @@ def close_board(member: MemberDep, session: SessionDep, now: NowDep):
 
 
 # --------------------------------------------------
-# 5. DASHBOARD
+# 5. MEALS: DISH IDEAS AND THE FOOD PLAN
+# --------------------------------------------------
+# Each answers with {"list", "meals"}: the list (the dish ideas are in it, as "dishes")
+# and the food plan, so both pages stay current.
+
+
+def meals_now(session, member, now):
+    today = today_for(session, member, now)
+    return {
+        "list": service.shopping_list(session, member.household_id, today),
+        "meals": dishes.food_plan(session, member.household_id, today),
+    }
+
+
+@router.get("/meals")
+def get_meals(member: MemberDep, session: SessionDep, now: NowDep):
+    return meals_now(session, member, now)
+
+
+@router.post("/dishes/{dish_id}/plan")
+async def plan_dish(
+    dish_id: int, member: MemberDep, session: SessionDep, now: NowDep, sources: DishPhotosDep
+):
+    dish = dishes.plan_dish(session, member.household_id, dish_id, now)
+    await photos.report_use(sources, dish.photo)
+    return meals_now(session, member, now)
+
+
+@router.delete("/dishes/{dish_id}/plan")
+def unplan_dish(dish_id: int, member: MemberDep, session: SessionDep, now: NowDep):
+    dishes.unplan_dish(session, member.household_id, dish_id)
+    return meals_now(session, member, now)
+
+
+@router.put("/dishes/{dish_id}/people")
+def set_dish_people(
+    dish_id: int, body: PeopleIn, member: MemberDep, session: SessionDep, now: NowDep
+):
+    dishes.set_people(session, member.household_id, dish_id, body.people)
+    return meals_now(session, member, now)
+
+
+@router.post("/dishes/add-missing")
+async def add_dish_ingredients(
+    body: DishIdsIn,
+    member: MemberDep,
+    session: SessionDep,
+    now: NowDep,
+    swiggy: SwiggyDep,
+    zepto: ZeptoDep,
+    sources: DishPhotosDep,
+):
+    # What the dishes need and is not at home onto the list (it plans them too)
+    hid = member.household_id
+    chosen = [dishes.household_dish(session, hid, i) for i in dict.fromkeys(body.dish_ids)]
+    for dish in chosen:
+        dishes.plan_dish(session, hid, dish.id, now)
+        await photos.report_use(sources, dish.photo)
+    result = await dishes.add_missing(
+        session,
+        {"swiggy": swiggy, "zepto": zepto},
+        hid,
+        chosen,
+        now=now,
+        today=today_for(session, member, now),
+    )
+    return {**meals_now(session, member, now), **result}
+
+
+@router.post("/dishes/{dish_id}/cooked")
+def dish_cooked(dish_id: int, body: CookedIn, member: MemberDep, session: SessionDep, now: NowDep):
+    # Takes its ingredients off the pantry; "used" changes amounts that were different
+    used = [entry.model_dump() for entry in body.used]
+    today = today_for(session, member, now)
+    dishes.mark_cooked(session, member.household_id, dish_id, today, now, used)
+    return meals_now(session, member, now)
+
+
+@router.post("/dishes/{dish_id}/uncook")
+def undo_dish_cooked(dish_id: int, member: MemberDep, session: SessionDep, now: NowDep):
+    dishes.undo_cooked(session, member.household_id, dish_id)
+    return meals_now(session, member, now)
+
+
+@router.post("/dishes/close")
+def close_dish_ideas(member: MemberDep, session: SessionDep, now: NowDep):
+    # Ideas not chosen go; planned dishes stay in the food plan
+    dishes.close_board(session, member.household_id)
+    return meals_now(session, member, now)
+
+
+@router.get("/dishes/{dish_id}/photo")
+async def dish_photo(
+    dish_id: int, member: MemberDep, session: SessionDep, now: NowDep, sources: DishPhotosDep
+):
+    # Asked by each card on its own, so a reply never waits for photos
+    dish = dishes.household_dish(session, member.household_id, dish_id)
+    if dish.photo is None or dish.photo.source == "none":
+        photo = await photos.photo_for(session, sources, dish.name, now)
+        if photo is not None:
+            dish.photo = photo
+    return {"photo": dishes.photo_out(dish.photo)}
+
+
+# --------------------------------------------------
+# 6. DASHBOARD
 # --------------------------------------------------
 
 

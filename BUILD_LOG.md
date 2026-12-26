@@ -418,6 +418,212 @@ Asking "What do I need for white sauce pasta?" gave a long essay and no products
 
 ---
 
+## 2026-12-25 · The "Calm kitchen" redesign
+
+The design was agreed on a canvas first, then built into the app without changing any page, tab, button or click path.
+- **Type and colour:** Fraunces (titles, the assistant's words, money on Spending) and Inter (everything else), both self-hosted from `@fontsource-variable`, so the CSP needs no change. New tokens in `index.css`: paper and green-black palettes, `--tile` behind product photos (Swiggy's white photos blend into it with `mix-blend-mode: multiply`), `--marker` for item names in answers, `--save-bg`/`--save-ink` for the saving chip, and two shadow levels. Soft tints are mixed from the accent, so Telegram themes still match.
+- **Shop:** larger serif titles, a quiet segmented toggle, cards with a "−N%" chip, plus/check icons, hover lift and a staggered rise-in, a progress line under the board title, a 72px mic with a halo, and an ink "Order this list". The first screen has a glow and a ring around the orb, plus one line saying what to do.
+- **Spending:** page title, a 64px total, the change against last week, a budget bar, a Chart/Table toggle, this week's bar darker, a meter for each item at home (scaled to the longest-lasting item), and bag icons on purchases. New helper `budgetLine` with a test.
+- **Icons:** `components/Icons.tsx` replaces the ⚠, ✓ and ▶ characters.
+- **Checks:** tsc, eslint, 47 tests and the build pass. Screenshots in light and dark, desktop (1440×900) and phone (390×844), all with test data, show:
+  - both fonts load;
+  - no text is cut off, and nothing goes past the screen edge;
+  - the last product card scrolls clear of the dock.
+- **Fixed after the screenshots:**
+  - on the phone, "Log out" ran past the header edge;
+  - with an MRP, the Add button dropped to its own line;
+  - greyed photos looked muddy in dark mode;
+  - past-week bars were too faint. They now have at least 3:1 contrast against the card.
+
+## 2026-12-25 · New first screen: the kitchen table
+
+The user asked for a first screen that looks completely different. It was drawn on the canvas first (desktop dark and light, phone) and built after a go-ahead.
+- `components/FirstScreen.tsx` replaces the centred greeting (AssistantPanel no longer has a centred mode). Same jobs as before: the text box, the mic in the bottom bar, header and tabs.
+- Running low = pantry items with 2 days or fewer (`RUNNING_LOW_DAYS`), soonest first, two at most, from `/web/dashboard`. Add sends words to the assistant, so items go on the list the same way as typing.
+- On a wide screen (xl), the plate's size follows the screen height. The cards are placed by percentage, so they stay on the rim.
+- Checks: tsc, eslint, 49 tests (2 new) and the build pass. Screenshots, light and dark, at 1440×900, 1366×768, 1024×768 and 390×844: nothing cut off and nothing past the edge.
+- Fixed after the first screenshots:
+  - the name wrapped onto its own line;
+  - the hint fell under the bottom bar on the laptop;
+  - "this week?" split on the tablet;
+  - the spend was cut off on the phone.
+
+## 2026-12-25 · Light / dark switch
+
+The user asked for a dark and light mode switch.
+- The colours for both modes were already there (`data-theme` on `<html>`). New pieces:
+  - `lib/theme.ts`: the pick is saved as `pantrio.theme` in localStorage, otherwise the device's setting is used;
+  - `components/ThemeSwitch.tsx`: `role="switch"` named "Dark mode", with a moon or sun icon;
+  - `main.tsx` sets the saved pick before the first paint.
+- Hidden inside Telegram: Telegram's `--tg-theme-*` colours win there, so the switch would do nothing.
+- The 320 px check found the first screen too wide: the text box's natural width stretched the grid column. Fixed with `grid-cols-1`. The header was tightened for narrow phones (Log out as an icon below `sm`).
+- Checks: tsc, eslint, 52 tests (3 new) and the build pass. Light and dark at four sizes: nothing cut off. A browser run (follow, flip, reload, login page) at 320, 390 and 1440 px shows no overflow, and the pick is kept after a reload.
+
+## 2026-12-26 · Swiggy refuses the account (403)
+
+The user reported a problem connecting Swiggy Instamart: an error after the OTP. Checks, read-only and with the user's OK:
+- **The logins work.** Two fresh logins (one asking for `mcp:tools mcp:resources mcp:prompts`) and one refresh were saved.
+- **Swiggy accepts the token.** A made-up token gets 401 "Invalid JWT signature"; no token gets a normal 401 with WWW-Authenticate.
+- **Every call with the real token is refused.** It gets 403 at the MCP `initialize` handshake, on /im, /food and /dineout. CloudFront (`x-cache: Error from cloudfront`) replaces the answer with Swiggy's website error page.
+- **Not the scope.** Swiggy's docs list 403 as "scope too narrow", but the wider scope changed nothing, and the refresh answer has no scope field.
+- **So the block is on Swiggy's side, for this account or client.** The docs say access is invite-based, controlled per Swiggy account, and can be revoked without notice. The same setup worked on 22 Dec (the address was chosen then). The user can write to builders@swiggy.in.
+- **Pantrio's part:** 403 / −32003 was handled as an expired login, so the app kept asking for a new one. Now it raises `SwiggyForbiddenError`, with its own message and API error `swiggy_forbidden` (409). It is handled in the agent tools, the bot's address replies and checkout. 7 new tests; 407 backend tests pass.
+
+## 2026-12-26 · Zepto next to Swiggy: the connection (phase 5.3, slice A)
+
+Swiggy kept refusing the account with a 403, so a second store was added. The first plan was to replace Swiggy; the household then chose to keep both.
+
+- **Learned from read-only calls** (with the household's OK; only shapes were printed, never personal values):
+  - `list_saved_addresses` sends `{"summary", "addresses": [{"id", "label", "addressLine", "postalCode", ...}], "count"}`;
+  - `search_products`, `search_multiple_products`, `view_cart` and `list_order_history` send structured data; prices are in paise (`price`, `mrp`);
+  - `get_past_order_items` and `get_user_details` answer **in words only**. The first version of the result reader treated that as an outage. It now keeps the words (`data: None`, `message: text`). Past items are a numbered list with "(ordered in N orders)" plus a list of product variant ids; slice B parses it;
+  - `get_payment_methods` refuses an empty cart.
+- **Bugs found and fixed:**
+  - the first address parser guessed at field names; it now reads Zepto's real fields;
+  - `.title()` would turn the label "mom's place" into "Mom'S Place". Now only the first letter is capitalised;
+  - with two store buttons the header ran past the edge at 320–390 px and at 768 px ("Connect Swiggy" + "Connect Zepto"), and "Delivering to Davangere" was cut off at 1024 px. Fixed by giving the buttons their own row on phones, the short form below 1024 px, and "Delivering to" only from 1280 px. Checked at 320, 360, 390, 768, 1024, 1280 and 1440 px for overflow and cut-off text, both when connected and when not.
+- **Decisions:**
+  - Zepto has its own tables (migration `0008`), with a random `device_id` per household, which Zepto's `update_cart` needs as the cart key;
+  - every Zepto session selects the saved address first, because Zepto keeps the store per session;
+  - one shared panel for both stores, so the two can't drift apart;
+  - a bare network error from a store's login server answers `store_down`, because it could come from either store.
+- **Verified:**
+  - the real login through the bot (`/zepto`) and the real address list;
+  - 464 backend tests (new: unit, accounts, API, bot, web and the MCP SDK path), ruff;
+  - 55 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · One store menu instead of two buttons
+
+Asked for: a dropdown to choose which store to order from, instead of a Swiggy button and a Zepto button side by side.
+
+- **The choice is saved on the household** (migration `0009`, `household.store`, default `swiggy`), not in the browser, because the bot and the assistant place orders too. The web app has the store menu, and the bot has `/store`.
+- **No gaps:** while Zepto is chosen, every step that would buy from Swiggy is refused with the reason: the assistant's search, product cards, adding them to the list, cart, payment options and order proposals; the cart and place-order services (so the admin API too); and Confirm. A Confirm made before switching keeps its buttons and works again after switching back. The assistant is told to say Zepto ordering comes next and to offer switching back.
+- **Layout bugs found and fixed:**
+  - at 320 px the button with its arrow pushed Log out past the edge. Fixed with tighter padding below 360 px and 28 px switch and Log out buttons there;
+  - on phones the open menu hung off the left edge. It now spans the screen under the header.
+  Checked at 320, 360, 390, 768, 1024, 1280 and 1440 px, light and dark, closed and open, for overflow and cut-off text.
+- **Verified:** 469 backend tests, ruff, migration up/down/check on a temporary database, then the real database migrated after a backup (`data/home_butler.backup-before-0009.db`); 60 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · Zepto products
+
+Asked for: slice B of Zepto next to Swiggy, the products.
+
+- **One board, two stores:** the product board now searches the store the household orders from. Its table became `pick`, with the store and Zepto's product id (migration `0010`: rows copied and marked Swiggy, and a downgrade keeps the Swiggy ones). The board code moved to `shopping/picks.py`, and the pack-size reader to `pantry/packs.py`, because both stores use them. Zepto searches every thing in one `search_multiple_products` call.
+- **Zepto's rules in code:** before any Zepto search, the assistant must call `zepto_usual_products` (Zepto's past-order products, read from its words-only answer) once per conversation. Until it has, the search is refused with that reason. The tool descriptions and instructions tell it to use the exact past names as search words, and to turn a dish into its ingredients.
+- **Facts checked with read-only calls (with permission):** prices in paise; `availableQuantity` is a small count, so above 0 means in stock; `isAd` marks sponsored results; "10 x 10 g" packs read as 100 g; Zepto's photos are about 170 KB, and resizing the `tr:` part to 400 px makes them about 17 KB. A real board on a copy of the database gave products, prices, sizes and card photos for every thing. All 50 past products came back with their ids.
+- **Bug found and fixed:** a Zepto login renewed in the middle of a task opened a new session without the store chosen (Zepto keeps it per session). Every session the connection opens now chooses it again.
+- **Bug found live and fixed:** after switching to Zepto, the assistant answered "your Swiggy login is expired" without calling any tool. Its chat (from Dec 22) ended in five such answers and it copied them. A line in the per-turn instructions was not enough when replayed on a copy of the database. A note in the conversation when the store changes ("the household orders from Zepto now…") fixed it: the replay called `zepto_usual_products`, then `show_products`, and showed Zepto's ice creams.
+- **Bug found live and fixed:** a 9-item board showed 4 items as "Not on Zepto". Zepto had answered only 5 of the 9 queries. Boards now search 5 at a time, and a query missing from an answer is searched alone. The same 9 queries, checked read-only: 10 products each.
+- **Picks stay with their store:** a Swiggy cart takes only Swiggy picks. After a switch, the other store's picks wait, and its board refuses Add with the reason.
+- **Verified:** 487 backend tests, ruff, migration up/check/down/up on a copy of the real database with labelled test rows, then the real database migrated after a backup (`data/home_butler.backup-before-0010.db`); 62 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · Zepto cart and cash-on-delivery orders
+
+Asked for: slice C, "and make sure you do not order anything".
+
+- **Nothing real was ordered or changed:** `update_cart` and `create_order` (not even the preview) were never called on the real account. Everything was built and tested against the fake Zepto. Only the argument names were checked, against Zepto's published tool schemas.
+- **Shapes not seen yet are read loosely and refused rather than guessed:** the answers of `update_cart`, `view_cart` with items, `get_payment_methods` and the `create_order` preview have not been seen from the real Zepto. Cash on delivery counts as offered only when an answer names it and does not mark it off; a cart line without a product id or a quantity stops the order; Zepto's preview and order words are kept as given.
+- **Same guards as Swiggy's checkout:** one `UPDATE` claims the order (a double tap orders once, and no order starts while another is unclear); the live cart must match the reviewed fingerprint; cash on delivery is checked again; a fresh preview just before placing (a drop zone asked for then stops it); `create_order(confirmOrder: true)` goes through `call_once`. The order ids in Zepto's history are noted just before sending, so a lost answer can be matched to exactly one new order afterwards.
+- **One Confirm flow for both stores:** proposals point at a Swiggy checkout or a Zepto order (`AgentConfirmation.store`). Confirm picks the store's checkout, and the store switch still stops a proposal for the other store.
+- **Noticed:** in a Zepto conversation the store note is added once on the second turn even without a switch (the first turn keeps no note). Harmless; left as is.
+- **Verified:** 531 backend tests (93% coverage), ruff, migration `0011` up/check/down/up on a copy of the real database, then the real database migrated after a backup (`data/home_butler.backup-before-0011.db`); 63 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · Cart page and more than one pack
+
+Asked for: "a cart page and an option to add more than one of the same item".
+
+- **Cart tab:** the list from `/web/list`, on its own page with a total. Plan items keep the packs the plan works out; added products get − / + (at one pack, − removes it). Ordering still goes through the assistant ("Order this list" on the Shop page), so there is one review and confirm flow. A cart in an order waiting for the OK is locked and shows Review order.
+- **Packs:** `picks.set_packs` (1 to 20, a guard against slips; the store's own limit is applied when the cart is built, with a warning). It refuses while the pick's order waits for the OK or after it was placed. The assistant can do it too (`set_packs`).
+- **Bug found and fixed:** carts saved the order's id on each pick but not the order itself. In the same database session (`expire_on_commit=False`), the pick still looked unordered, so a pick in a waiting cart could be changed. The Swiggy and Zepto carts now link the order object.
+- **Verified:** 532 backend tests, ruff; 68 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · Zepto cart and preview checked on the real account
+
+Asked for: "yes go ahead with the zepto check" (one item into the cart, a preview with `confirmOrder: false`, the cart emptied). `confirmOrder: true` was never sent. The cart was empty before and empty after each step. Only shapes were printed (keys, types, booleans and amounts; no address, names or ids).
+
+- **`update_cart` and `view_cart`:** `{"items": [{"productVariantId", "storeProductId", "quantity", "name", "price", "mrp", ...}], "isEmpty", "totalItems"}`. The cart reader read it as written.
+- **`get_payment_methods`:** words only. It is refused while the cart is empty. Methods sit under "Available Payment Methods" and "Unavailable methods:", and Zepto asks that its exact names be used. **Fixed:** cash on delivery counted as offered even if listed under "Unavailable methods"; the reader now follows the two parts, and the label is Zepto's "Cash on Delivery".
+- **`create_order` preview:** structured: `isPreview`, `items`, `paymentMethod`, `toPayAmount`, `subTotal`, `deliveryFee`, `packagingFee`, `taxes`, `discount`, `otherFees [{title, amount}]`, `deliverable`, `requiresConfirmation`, `offers`, `freeDelivery`, and `deliveryAddress` with the full address line. Its text (about 1,400 characters) also has the address. **Fixed:** the summary showed Zepto's whole text; it now shows Zepto's numbers ("To pay Rs 81.00: items …, delivery …, packaging …") and never the address. Order answers keep only a short message or their first line. A preview marked not deliverable is refused.
+- **Still unseen:** the answer to a real order (`confirmOrder: true`), and the order history after one. Those readers stay loose: an unreadable answer becomes "unknown" and is checked in the order history, never sent again.
+- **Verified:** 536 backend tests, ruff.
+
+## 2026-12-26 · Zepto spending from order history (slice D)
+
+Asked for: "go ahead with slice D". Only read-only Zepto calls: `list_order_history` and `get_order_detail`.
+
+- **How:** the history gives 8 orders a page with no dates; each new delivered order's detail gives the date, the lines (packs delivered, Zepto's final price per line, refunds) and the total. Delivered orders become purchases from "Zepto". Lines of products linked to an item restock it, and linking a product later restocks its past lines (shared `restock_past_lines` for both stores). No import at login: the **Bring in past orders** button in the Zepto panel, or the assistant (`import_zepto_orders`). No migration: `PurchaseSource.ZEPTO` is stored as text.
+- **Bug found while testing and fixed:** with 20 orders a run taken newest first, the next run saw page 1 as already recorded and stopped, so the older ones would never come in. Orders are now taken oldest first.
+- **Checked on the real account, on a copy of the database** (counts only printed; the copy deleted; the real database not changed): 42 orders came in over 3 runs (20, 20, 2; at most 11 seconds a run), every date and line price read. **Bug found and fixed:** when a pack was not delivered, Zepto put the refund on the line and left the order's refund at 0, so the total counted money that was refunded; the larger of the two now comes off, never both. After the fix, every order's lines are at or below what was paid, and the difference is Zepto's fees (₹0.02 to ₹74.38), shown in Spending as "Fees and discounts".
+- **Verified:** 543 backend tests (94% coverage), ruff; 70 frontend tests, tsc, eslint and the build.
+
+## 2026-12-26 · Security check of the Zepto work
+
+Asked for: "go ahead with the security check". Covered everything changed since the last check (2026-12-25): the Zepto package, migrations 0008–0011, the store menu, the Cart page, packs and the order-history import.
+
+- **Fixed: login codes in the server log.** Uvicorn's own access log printed whole URLs, so the store login callback's one-time `code` and `state` were written to the console (seen once, for the real Zepto login; that code was already used and is useless without the PKCE verifier). The access log is now off in `home-butler` and in the Docker command; the app's own request log keeps the path only. A test keeps it off.
+- **Fixed: Zepto's refusal words had no length limit** on their way to the household and the assistant. They are now one line of at most 300 characters (the real preview text carries the full address, so a long refusal could too).
+- **Checked, no change needed:**
+  - every `/web` route but sign-in needs a member; ids (proposals, checkouts, picks, Zepto orders) are checked against the household;
+  - `/api` and `/docs` answer only on this PC;
+  - the login state is random (32 bytes), single-use and expires after 10 minutes, with PKCE S256; the verifier and the tokens are stored encrypted; the callback page escapes what it shows;
+  - Zepto photos are https from `cdn.zeptonow.com` only (checked in code and by the page's content policy);
+  - orders keep Zepto's numbers, not its preview text, and messages are capped at 500 characters; the order-history import keeps no address or invoice link;
+  - two imports at once cannot count an order twice (unique purchase id per household and store; the clash is a 409);
+  - the assistant can only propose orders: Zepto's product names reach the model, but only the household's Confirm tap orders.
+- **Accepted for now:** a household member could send someone a login link that connects that person's Zepto account to the member's household. Only invited members can make login links, so this stays until there are outside users.
+- **Housekeeping:** 42 old layout screenshots and a TypeScript build cache in `frontend/` were untracked and not ignored, so `git add .` would have committed them. The screenshots were moved out of the repo; the cache file was deleted.
+- **Dependencies:** none added since the redesign's self-hosted fonts; `npm audit` finds 0 vulnerabilities; the Python lock file is unchanged (CI runs pip-audit).
+- **Verified:** 545 backend tests (94% coverage), ruff; the restarted server logs the callback by path only.
+
+## 2026-12-26 · Party ideas and the food plan
+
+Asked for: "I tell there is a party at home and 5 extra ppl are coming over ... it gives the different foods I can make along with the recipe and also ask if it can add the ingredients to the cart and to the food plan where the food I cook will be stored". Chosen with the household: recipes from Pantrio's assistant; photos from a photo service, else AI-made; cooked dishes take their ingredients off the pantry. Built as the approved design canvas shows.
+
+- **How:** the assistant writes the recipes (`suggest_dishes`, strict schema); code checks them (at most 6 dishes, 25 ingredients, 15 steps, 50 people) and does all the maths: scaling to the people coming (pieces rounded up), what is at home from the same plan as the weekly list, packs to buy. A new set of ideas replaces the old ones; planned dishes stay. Migration `0012` adds `dish` and `dish_photo` and a `COOKED` stock event, which lowers the estimated stock but is left out of learned usage (a party is not normal use).
+- **Photos:** Unsplash search, used only when the photo's description names the dish; Unsplash's rules followed (hotlinked, credit with `utm_source`, the download reported once when a dish is planned, key on the server). Else an AI picture, saved under `data/dish_photos` with a random name. One photo per dish name is kept; "no photo" is tried again after a day, and a failed call is not kept.
+- **Missing ingredients:** shared needs are merged across dishes, stock is taken off, then the store orders go to is searched in groups of 12 (on Zepto with past product names, as Zepto asks). Each group is added before the next search, because a search replaces picks not added yet.
+- **Bugs found while testing and fixed:**
+  - bulk deletes left old objects in the session, so Undo showed the stock from before; deletes now go through the session;
+  - cooking from the web app failed once because the pantry item was dropped from memory before its event was saved; the item is now held while events are added;
+  - ingredients that Pantrio does not track always got one pack; they now use the recipe's own amount;
+  - on phones the header overflowed with four tabs; the tabs now have their own row. The Shop page on phones was wider than the screen; its grid column can now shrink.
+- **Verified:** 575 backend tests (93% coverage), ruff; 83 frontend tests, typecheck, eslint, the build, `npm audit` (0). Migration `0012` up, down and up again on a scratch copy, `alembic check` clean; then applied to the real database after a backup (`data/home_butler.backup-before-0012.db`). Screens checked at 1280, 390 and 320 pixels wide with test data: nothing cut off. No new packages.
+- **Needs from the household:** `UNSPLASH_ACCESS_KEY` and `IMAGE_MODEL` in `.env` for photos (without them, cards show letter tiles).
+
+## 2026-12-26 · Order preview page
+
+Asked for: "during checkout, add a preview page with the order items, prices of those items, the total cost, delivery and handling fee, the total price and then the name, phone number, address to confirm". Drawn on a canvas first (desktop, phone, first time with no phone number) and approved.
+
+- **Where the phone number comes from:** checked read-only on the real Zepto account (field names only printed): the account details, saved addresses, order history, order details, the cart and the login token carry no phone number. Zepto gives the name (in words) and the full address. Chosen with the household: the number is saved once in Pantrio. Not checked: whether Zepto's order preview text holds it (that needs an item in the real cart; not done without a clear go-ahead).
+- **How:** the bill each store showed is now kept with the reviewed cart (Zepto: the preview's numbers; Swiggy: its own bill rows). The preview page reads the name and full address from the store each time it opens and never stores them; if the store can't be read, it says so and still shows the items, bill and saved address label. Fees keep the store's own names (Zepto's `packagingFee` shows as "Packaging fee"; a handling fee shows under the title Zepto gives it). Confirm is refused in one place (`confirmations.confirm`) when no phone number is saved, so the web app, the bot and the API agree; the proposal stays open.
+- **Bugs found while testing and fixed:** the desktop and phone layouts each had their own Confirm button (two in the page for screen readers and tests), now one action area that is a bottom bar on phones; at 320 px the phone number form made the page wider than the screen; the placeholder was cut off.
+- **Verified:** 589 backend tests (94% coverage), ruff; 88 frontend tests, typecheck, eslint, the build. Migration `0013` up, down and up again on a scratch database, `alembic check` clean; then applied to the real database after a backup (`data/home_butler.backup-before-0013.db`). Screens checked at 1280, 390 and 320 pixels, light and dark, with test data: nothing cut off. No new packages.
+
+## 2026-12-26 · Product names on the Shop board
+
+Reported: typing "magnum" got an answer that the ice cream is available, but no card on the board.
+
+- **Cause:** for a single product name the agent answered from an earlier search in the conversation instead of searching again, so no board was made (closing a board deletes its picks). Also found while testing: Zepto lists Kwality Wall's Magnum *Brownie* before the exact *Chocolate Truffle* stick even when searched by its full name, and the board took the store's first product; and after the past-products lookup the agent swapped "cornito ice cream" for a past Cornitos Nachos product.
+- **Fix:** the prompt and the `show_products` description say a product or brand on its own means a search in that turn, keep the brand in the query, and say so when the pick is another product; the past-products answer says to use a past name only for the same brand and kind. `best_choice` now takes the product whose name fits the search words best (the whole name, then how many words), ties keeping the store's order.
+- **Then, in the real app, "magnum" again got no card:** the model (gpt-4.1-mini) follows the new rule only some of the time. Added a check in the turn loop (`named_old_product`): an answer that names a product from an earlier tool output, with no tool called in that turn, is dropped and the model is told once to call `show_products` first.
+- **Verified:** live on a copy of the database with the real model and Zepto read-only (no cart or order tools, no login renewal): "magnum" made a board 4 times of 4; no more nachos. Not fully fixed: a follow-up like "chocolate truffle" kept the brand in 1 run of 2, and Zepto's search does not turn "Cornito" into Cornetto. 591 backend tests, ruff.
+
+## 2026-12-26 · The range for a brand
+
+Reported: "magnum" showed one card "when there are so many". Not the model: the board was made for one product per thing (right for a dish).
+
+- **How:** a new agent tool `show_range` searches once and puts every product whose name has the most of the search words on the board (ads left out unless nothing else; in stock first; at most 12), each as its own card with the usual Add button. A particular product ("magnum chocolate truffle") still uses `show_products`. Same rules as the board: Zepto's past products first, the board replaced.
+- **Verified:** live on a copy of the database with the real model and Zepto read-only: "magnum" showed 6 Magnum products, "cornetto" 9 Cornetto products, "magnum chocolate truffle" one card. 595 backend tests, ruff. The board's "Add all" button now adds every card of a range too.
+
+## 2026-12-26 · Model comparison and the fixes it showed
+
+Asked for: compare models, then "fix all of them". The live comparisons ran on copies of the database with the real model and Zepto read-only (no cart or order tools, no login renewal); `.env` was not changed by me.
+
+- **Comparison** (same 6 messages, 2 runs each): gpt-4.1-mini (the model then set) showed the Magnum range every time but searched "cornito" as typed; gpt-4.1 understood Cornetto but twice answered "magnum" from memory, with no cards; `gpt-5-mini` is not offered to this key, so `gpt-5.4-mini` (the nearest small GPT-5 model it lists) ran instead and followed the board rules best. The household set `AGENT_MODEL=gpt-5.4-mini`; the app reads it at start.
+- **Fixes:** the search-first check also fires when the household's words name a product seen earlier and nothing was checked ("magnum" again got "six Magnum options" with no cards); Zepto's past products are looked at by the first search itself (the refusal made models fall back to `search_zepto`, which shows no cards; its description now says so); only the last 10 messages go to the model; a range board has no Add all and no progress bar (migration `0014`, `pick.from_range`; backup `data/home_butler.backup-before-0014.db`); the closest-name rule only moves a product ahead when it has every search word (counting words put a Dairy Day cone ahead of Zepto's own Cornetto for "Cornetto ice cream").
+- **Verified:** 599 backend tests (94%), ruff, migration up/down/up on a scratch database and `alembic check`, then on the real database after the backup; 90 frontend tests, typecheck, eslint, build, npm audit 0. Live with gpt-5.4-mini, 2 runs of 7 messages: "magnum" showed 6 cards 8 times of 8 (also repeated in the existing chat), "magnum chocolate truffle" the single stick 2 of 2, the pasta board and "add the butter" right. "cornito ice cream": once the Cornetto card, once a search for "Cornito" that found only Cornitos nachos, said so plainly.
+- **Input size:** about 18,000–21,000 tokens a message; most of it is the rules and the tool list sent with every model call, so the 10-message limit stops growth more than it cuts today's size.
+
 ## Open items
 
 - **Live check on a real account** (needs a phone + OTP login), with read-only calls first:
@@ -440,6 +646,10 @@ Asking "What do I need for white sauce pasta?" gave a long essay and no products
   - the **Open Pantrio** button and the Mini App sign-in;
   - the browser sign-in through the bot;
   - recording in Telegram's in-app browser on Android and iPhone. If the mic is blocked there, the page says so and typing still works.
+- **Live check of Zepto products with the real agent**: `zepto_usual_products`, then `show_products` from a real conversation.
+- **Zepto's answer to a real order** (`confirmOrder: true`): unseen until the first real order, which needs the household's own Confirm.
+- **Dish photos:** an Unsplash key and an image model in `.env`, then a real party request to see the photos and the credit.
+- **Zepto spending in the real database:** the household taps **Bring in past orders** (3 taps for 42 orders), then matches products to items.
 - **Live check of Swiggy products on the Shop page**: `show_products` with the real agent and a real search, then adding them and reviewing the cart (changing the real cart only with a go-ahead).
 - **Before real users:** app login and access control, Swiggy's production approval, and a data agreement (DPA), because the agent's model provider (OpenAI for now) processes household data outside India.
 

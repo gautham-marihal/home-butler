@@ -11,7 +11,8 @@ from home_butler.db.models import (
 )
 from home_butler.households import service as households
 from home_butler.pantry import items
-from home_butler.swiggy import accounts, catalog, picks
+from home_butler.shopping import picks
+from home_butler.swiggy import accounts, catalog
 from home_butler.swiggy import cart as cart_service
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.tools import SwiggyToolError
@@ -63,7 +64,8 @@ def thing(name, query=None, packs=None):
 async def pasta_board(session, gateway, hid, wanted=None):
     if wanted is None:
         wanted = [thing("Penne", "penne pasta"), thing("Butter"), thing("Cheese")]
-    found = await picks.find_picks(session, gateway, hid, PASTA, wanted, now=NOW, today=TODAY)
+    gateways = {"swiggy": gateway, "zepto": None}
+    found = await picks.find_picks(session, gateways, hid, PASTA, wanted, now=NOW, today=TODAY)
     session.commit()
     return found
 
@@ -189,7 +191,9 @@ async def test_what_can_be_asked_for(session, monkeypatch):
     too_many = [thing(f"Thing {i}") for i in range(picks.MAX_WANTED + 1)]
     for wanted, title in (([], PASTA), (too_many, PASTA), ([thing("Butter")], " ")):
         with pytest.raises(ValueError):
-            await picks.find_picks(session, gateway, hid, title, wanted, now=NOW, today=TODAY)
+            await picks.find_picks(
+                session, {"swiggy": gateway}, hid, title, wanted, now=NOW, today=TODAY
+            )
     with pytest.raises(ValueError, match="Packs"):
         await pasta_board(session, gateway, hid, [thing("Butter", packs=0)])
 

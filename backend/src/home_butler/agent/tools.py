@@ -3,28 +3,37 @@ from datetime import date
 from decimal import Decimal
 
 from pydantic import ValidationError
+from sqlalchemy import String, and_, cast, or_, select
 
 from home_butler.agent import confirmations
 from home_butler.api.schemas import HouseholdUpdate
 from home_butler.core.errors import ConflictError, NotFoundError
 from home_butler.core.money import to_paise, to_rupees
 from home_butler.core.text import name_key
-from home_butler.db.models import CheckoutStatus, StockEventKind
+from home_butler.db.models import AgentItem, AgentItemKind, CheckoutStatus, StockEventKind
 from home_butler.households import service as households
+from home_butler.meals import dishes, photos
 from home_butler.pantry import items, profile
 from home_butler.pantry.estimates import apply_pack_answer, confirm_estimates
 from home_butler.pantry.plan import build_plan
+from home_butler.shopping import picks
 from home_butler.spending.service import list_purchases, weekly_spending
-from home_butler.swiggy import accounts, catalog, history, picks
+from home_butler.swiggy import accounts, catalog, history
 from home_butler.swiggy import cart as cart_service
 from home_butler.swiggy import checkout as checkout_service
+from home_butler.zepto import accounts as zepto_accounts
+from home_butler.zepto import cart as zepto_cart
+from home_butler.zepto import catalog as zepto_catalog
+from home_butler.zepto import checkout as zepto_checkout
+from home_butler.zepto import history as zepto_history
 
-# The agent's tools: thin wrappers over the household's own services and Swiggy.
+# The agent's tools: thin wrappers over the household's own services and the stores.
 # The maths (plan, rates, packs) stays in plain code; the model only asks for it.
 # No tool can place an order: propose_order only records a proposal for the household's tap.
 #
-# Every tool gets ctx {"session", "gateway", "household_id", "conversation_id", "now", "today",
-# "swiggy_needs", "picks_shown"} ("today" is the household's local date) and the model's
+# Every tool gets ctx {"session", "gateway" (Swiggy's), "zepto", "household_id",
+# "conversation_id", "now", "today", "swiggy_needs", "zepto_needs", "picks_shown",
+# "dishes_shown", "follow_ups"} ("today" is the household's local date) and the model's
 # arguments, and returns a dict.
 
 MAX_WEEKS = 52
@@ -105,6 +114,8 @@ async def household_overview(ctx, args):
         "guests_or_away": guests_or_away,
         "items_tracked": len(items.list_items(session, hid)),
         "swiggy_connected": accounts.find_account(session, hid) is not None,
+        "zepto_connected": zepto_accounts.find_account(session, hid) is not None,
+        "orders_from": households.STORES[household.store],
     }
 
 
@@ -137,7 +148,7 @@ async def get_plan(ctx, args):
     added = []
     for pick in picks.waiting_picks(ctx["session"], ctx["household_id"]):
         added.append({"name": pick.name or pick.wanted, "size": pick.size, "packs": pick.quantity})
-    return {"items": plan, "also_added_from_swiggy": added}
+    return {"items": plan, "also_added_from_the_store": added}
 
 
 async def add_item(ctx, args):
@@ -327,7 +338,13 @@ async def products_to_link(ctx, args):
     return {"products": found[:MAX_PRODUCTS], "total": len(found)}
 
 
+def swiggy_shopping(ctx):
+    # Swiggy products, carts and orders only while the household orders from Swiggy
+    households.require_store(ctx["session"], ctx["household_id"], "swiggy")
+
+
 async def search_swiggy(ctx, args):
+    swiggy_shopping(ctx)
     item = find_item(ctx, args["item"])
     found = await catalog.search(
         ctx["session"], ctx["gateway"], item.id, query=args["query"], now=ctx["now"]
@@ -397,13 +414,22 @@ def follow_ups(given):
     return kept[:MAX_FOLLOW_UPS]
 
 
+def gateways(ctx):
+    return {"swiggy": ctx["gateway"], "zepto": ctx["zepto"]}
+
+
 async def show_products(ctx, args):
+    # From the store the household orders from
+    session = ctx["session"]
+    past = None
+    if households.get_household(session, ctx["household_id"]).store == "zepto":
+        past = await zepto_usual_first(ctx)
     wanted = []
     for thing in args["items"]:
         wanted.append({"name": thing["name"], "query": thing["query"], "packs": thing["packs"]})
     found = await picks.find_picks(
-        ctx["session"],
-        ctx["gateway"],
+        session,
+        gateways(ctx),
         ctx["household_id"],
         title=args["title"],
         wanted=wanted,
@@ -412,7 +438,7 @@ async def show_products(ctx, args):
     )
     ctx["picks_shown"] = True
     ctx["follow_ups"] = follow_ups(args["follow_ups"])
-    return {
+    answer = {
         "title": found[0].title,
         "picks": picks_out(found),
         "next": "The app shows these as cards with photos and prices (in Telegram, as a list "
@@ -420,9 +446,40 @@ async def show_products(ctx, args):
         "on the list, and the to_buy picks by their `for` names exactly. No ingredient "
         "list, recipe, prices or sizes unless they ask. They add picks with a tap, or ask you.",
     }
+    return with_past(answer, past)
+
+
+async def show_range(ctx, args):
+    # Every product the store has for one brand or kind, as cards on the board
+    session = ctx["session"]
+    past = None
+    if households.get_household(session, ctx["household_id"]).store == "zepto":
+        past = await zepto_usual_first(ctx)
+    found = await picks.find_range(
+        session,
+        gateways(ctx),
+        ctx["household_id"],
+        title=args["title"],
+        query=args["query"],
+        now=ctx["now"],
+        today=ctx["today"],
+    )
+    ctx["picks_shown"] = True
+    ctx["follow_ups"] = follow_ups(args["follow_ups"])
+    answer = {
+        "title": found[0].title,
+        "picks": picks_out(found),
+        "next": "The app shows all of these as cards with photos and prices (in Telegram, as "
+        "a list under your reply). Answer in one short sentence: how many there are, and "
+        "whether they are what they asked for (say so plainly if none has the brand or name "
+        "they said). No list of names, prices or sizes unless they ask. They add the ones "
+        "they want with a tap, or tell you which.",
+    }
+    return with_past(answer, past)
 
 
 async def add_to_list(ctx, args):
+    # Added products go into the next cart of the board's store (refused for the other one)
     session = ctx["session"]
     hid = ctx["household_id"]
     if args["names"] is None:
@@ -448,6 +505,22 @@ async def add_to_list(ctx, args):
             continue
         added.append(pick.name)
     return {"added": added, "not_added": not_added}
+
+
+async def set_packs(ctx, args):
+    # How many packs of a pick to buy: one on the board or one added to the list
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    pick = picks.find_waiting(session, hid, args["name"])
+    if pick is None:
+        key = name_key(args["name"])
+        for shown in picks.shown_picks(session, hid):
+            if key in (name_key(shown.wanted), name_key(shown.name or "")):
+                pick = shown
+    if pick is None:
+        raise NotFoundError(f"{args['name']} is not on the board or the list")
+    picks.set_packs(session, hid, pick.id, args["packs"])
+    return {"name": pick.name or pick.wanted, "packs": pick.quantity}
 
 
 async def remove_from_list(ctx, args):
@@ -515,6 +588,7 @@ async def build_cart(ctx, args):
 
 
 async def payment_options(ctx, args):
+    swiggy_shopping(ctx)
     choices = await checkout_service.list_payment_choices(
         ctx["session"], ctx["gateway"], ctx["household_id"], now=ctx["now"]
     )
@@ -523,6 +597,7 @@ async def payment_options(ctx, args):
 
 async def propose_order(ctx, args):
     # Only a proposal: the household's tap on Confirm places the order
+    swiggy_shopping(ctx)
     proposal = await confirmations.propose(
         ctx["session"],
         ctx["gateway"],
@@ -580,7 +655,406 @@ async def import_swiggy_orders(ctx, args):
 
 
 # --------------------------------------------------
-# 5. TOOL SCHEMAS
+# 5. ZEPTO TOOLS
+# --------------------------------------------------
+# Zepto's rules: its past-order products first (once per conversation), then searches with
+# their exact names where one fits. Orders: payment methods, Zepto's preview, the household's
+# tap on Confirm, sent once; tracking stays in the Zepto app.
+
+USUAL_TOOL = "zepto_usual_products"
+
+
+async def zepto_status(ctx, args):
+    account = zepto_accounts.find_account(ctx["session"], ctx["household_id"])
+    if account is None:
+        return {"connected": False, "next": "They tap Connect Zepto; the app shows the button."}
+    answer = {
+        "connected": True,
+        "delivery_address": account.address_label,
+        "address_chosen": account.address_id is not None,
+    }
+    if account.address_id is None:
+        answer["next"] = "They choose the address with Connect Zepto (/zepto in Telegram)."
+    return answer
+
+
+def zepto_shopping(ctx):
+    # Zepto products only while the household orders from Zepto
+    households.require_store(ctx["session"], ctx["household_id"], "zepto")
+
+
+PAST_KEY = "zepto_past_products"  # in a search's answer: the past products it looked at
+PAST_NEXT = (
+    "Use one of these exact names as search words (show_products query, show_range, "
+    "search_zepto) only for a thing that is the same product: same brand and same kind "
+    "(a similar name of another kind does not count). Otherwise search with the "
+    "household's own words."
+)
+
+
+def zepto_usual_looked_at(ctx):
+    # True when this conversation has looked at the past-order products: the tool, or a
+    # search that did it on its own (its answer carries PAST_KEY)
+    if ctx.get("zepto_usual_known"):
+        return True
+    looked = ctx["session"].scalar(
+        select(AgentItem.id)
+        .where(
+            AgentItem.conversation_id == ctx["conversation_id"],
+            or_(
+                and_(AgentItem.kind == AgentItemKind.TOOL_CALL, AgentItem.text == USUAL_TOOL),
+                and_(
+                    AgentItem.kind == AgentItemKind.TOOL_OUTPUT,
+                    cast(AgentItem.payload, String).like(f"%{PAST_KEY}%"),
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    ctx["zepto_usual_known"] = looked is not None
+    return ctx["zepto_usual_known"]
+
+
+async def zepto_usual_first(ctx):
+    # Zepto asks for the past-order products before any search, once per conversation. A
+    # search looks at them itself when the model has not; returns them then, else None.
+    if zepto_usual_looked_at(ctx):
+        return None
+    found = await zepto_catalog.usual_products(
+        ctx["session"], ctx["zepto"], ctx["household_id"], now=ctx["now"]
+    )
+    ctx["zepto_usual_known"] = True
+    return found
+
+
+def with_past(answer, past):
+    # A search's answer, with the past products when it looked at them itself
+    if past is not None:
+        answer[PAST_KEY] = {"products": past, "next": PAST_NEXT}
+    return answer
+
+
+async def zepto_usual_products(ctx, args):
+    found = await zepto_catalog.usual_products(
+        ctx["session"], ctx["zepto"], ctx["household_id"], now=ctx["now"]
+    )
+    ctx["zepto_usual_known"] = True
+    return {
+        "products": found,
+        "next": f"{PAST_NEXT} Do not call this again in this conversation.",
+    }
+
+
+async def search_zepto(ctx, args):
+    zepto_shopping(ctx)
+    past = await zepto_usual_first(ctx)
+    found = await zepto_catalog.search(
+        ctx["session"], ctx["zepto"], ctx["household_id"], args["query"], now=ctx["now"]
+    )
+    products = []
+    for c in found[:MAX_PRODUCTS]:
+        products.append(
+            {
+                "variant_id": c["variant_id"],
+                "name": c["name"],
+                "size": c["size"],
+                "pack_amount": c["pack_amount"],
+                "pack_unit": c["pack_unit"],
+                "price_rupees": rupees(c["price_paise"]),
+                "in_stock": c["in_stock"],
+                "ad": c["is_ad"],
+            }
+        )
+    return with_past({"products": products}, past)
+
+
+async def link_zepto_product(ctx, args):
+    item = find_item(ctx, args["item"])
+    product, restocked = zepto_catalog.link_product(
+        ctx["session"],
+        item.id,
+        name=args["name"],
+        variant_id=args["variant_id"],
+        pack_amount=args["pack_amount"],
+        pack_unit=args["pack_unit"],
+    )
+    return {"item": item.name, "product": product.name, "past_orders_restocked": restocked}
+
+
+async def import_zepto_orders(ctx, args):
+    # Read-only: delivered Zepto orders into purchases (and stock, for linked products)
+    summary = await zepto_history.import_orders(
+        ctx["session"], ctx["zepto"], ctx["household_id"], now=ctx["now"]
+    )
+    out = zepto_history.summary_out(summary)
+    out["products_not_linked_to_items"] = out.pop("unlinked_names")[:MAX_PRODUCTS]
+    if out["more_waiting"]:
+        out["next"] = "More orders are waiting: call this again to bring them in."
+    return out
+
+
+async def zepto_products_to_link(ctx, args):
+    found = zepto_history.unlinked_names(ctx["session"], ctx["household_id"])
+    return {"products": found[:MAX_PRODUCTS], "total": len(found)}
+
+
+async def build_zepto_cart(ctx, args):
+    # Fills the real Zepto cart and reviews it; nothing is ordered
+    lines = None
+    if args["lines"] is not None:
+        lines = [{"variant_id": x["variant_id"], "quantity": x["quantity"]} for x in args["lines"]]
+    review = await zepto_cart.build_cart(
+        ctx["session"],
+        ctx["zepto"],
+        ctx["household_id"],
+        now=ctx["now"],
+        today=ctx["today"],
+        lines=lines,
+        cover_days=args["cover_days"],
+    )
+    if review["order_id"] is None:
+        return {
+            "cart": "empty",
+            "warnings": review["warnings"],
+            "not_linked": review["not_linked"],
+        }
+
+    cart_lines = []
+    for line in review["lines"]:
+        cart_lines.append(
+            {
+                "variant_id": line["variant_id"],
+                "name": line["name"],
+                "size": line["size"],
+                "quantity": line["quantity"],
+                "price_rupees": rupees(line["price_paise"]),
+            }
+        )
+    return {
+        "order_id": review["order_id"],
+        "delivery_address": review["address_label"],
+        "lines": cart_lines,
+        "items_rupees": rupees(review["items_paise"]),
+        "fees": "Zepto adds delivery and other fees; propose_zepto_order shows its preview",
+        "warnings": review["warnings"],
+        "not_linked": review["not_linked"],
+    }
+
+
+async def zepto_payment_options(ctx, args):
+    zepto_shopping(ctx)
+    found = await zepto_checkout.payment_choices(
+        ctx["session"], ctx["zepto"], ctx["household_id"], now=ctx["now"]
+    )
+    answer = {"options": found["choices"]}
+    if not found["choices"]:
+        answer["next"] = (
+            "Zepto does not offer cash on delivery for this order now, and Pantrio pays only "
+            "that way for now: they can order in the Zepto app."
+        )
+    return answer
+
+
+async def propose_zepto_order(ctx, args):
+    # Zepto's preview, then only a proposal: the household's tap on Confirm places the order
+    zepto_shopping(ctx)
+    found = await confirmations.propose_zepto(
+        ctx["session"],
+        ctx["zepto"],
+        ctx["household_id"],
+        ctx["conversation_id"],
+        args["order_id"],
+        args["payment_choice"],
+        now=ctx["now"],
+    )
+    if found["proposal"] is None:
+        return {
+            "drop_zone_needed": True,
+            "slots": found["drop_zone_slots"],
+            "next": "Ask the household where Zepto should drop the order, from these slots "
+            "only; then choose_zepto_drop_zone and propose again.",
+        }
+    proposal = found["proposal"]
+    return {
+        "proposal_id": proposal.id,
+        "summary": proposal.summary,
+        "next": "The household must tap Confirm in the app. You cannot place the order.",
+    }
+
+
+async def choose_zepto_drop_zone(ctx, args):
+    zepto_shopping(ctx)
+    await zepto_checkout.choose_drop_zone(
+        ctx["session"],
+        ctx["zepto"],
+        ctx["household_id"],
+        args["order_id"],
+        args["slot"],
+        now=ctx["now"],
+    )
+    return {"chosen": args["slot"], "next": "Call propose_zepto_order again."}
+
+
+async def zepto_order_status(ctx, args):
+    # An unclear order is looked for in Zepto's history; tracking is in the Zepto app
+    order = zepto_cart.household_order(ctx["session"], ctx["household_id"], args["order_id"])
+    if order.status == CheckoutStatus.UNKNOWN:
+        order = await zepto_checkout.recheck(
+            ctx["session"], ctx["zepto"], ctx["household_id"], order.id, now=ctx["now"]
+        )
+    answer = {
+        "status": order.status,
+        "items_rupees": rupees(order.items_paise),
+        "payment": zepto_checkout.COD_LABEL,
+        "zepto_order": order.order_ref,
+        "zepto_message": order.message,
+    }
+    if order.status == CheckoutStatus.UNKNOWN:
+        answer["next"] = zepto_checkout.UNCLEAR_MESSAGE
+    elif order.status == CheckoutStatus.PLACED:
+        answer["next"] = zepto_checkout.TRACK
+    return answer
+
+
+async def settle_zepto_order(ctx, args):
+    # Only with what the household saw in the Zepto app
+    order = zepto_checkout.settle(
+        ctx["session"], ctx["household_id"], args["order_id"], args["placed"]
+    )
+    return {"status": order.status, "message": order.message}
+
+
+# --------------------------------------------------
+# 6. MEAL TOOLS
+# --------------------------------------------------
+# Dish ideas for a meal or a party, with recipes the model writes, and the food plan.
+# The app shows the ideas as cards (photos, recipes, what is at home).
+
+
+def dishes_brief(found):
+    out = []
+    for dish in found:
+        out.append(
+            {
+                "name": dish["name"],
+                "status": dish["status"],
+                "people": dish["people"],
+                "at_home": f"{dish['at_home']} of {dish['total']}",
+                "to_buy": [i["name"] for i in dish["ingredients"] if i["state"] == "buy"],
+            }
+        )
+    return out
+
+
+def dishes_by_name(ctx, names):
+    return [dishes.find_dish(ctx["session"], ctx["household_id"], name) for name in names]
+
+
+def plan_day(value):
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"The day must be {DATE}") from exc
+
+
+async def suggest_dishes(ctx, args):
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    made = dishes.suggest(
+        session,
+        hid,
+        title=args["title"],
+        day=plan_day(args["day"]),
+        meal=args["meal"],
+        extra_people=args["guests"],
+        recipes=args["dishes"],
+        now=ctx["now"],
+    )
+    ctx["dishes_shown"] = True
+    ctx["follow_ups"] = follow_ups(args["follow_ups"])
+    stocks = dishes.pantry_stocks(session, hid, ctx["today"])
+    return {
+        "people": made[0].people,
+        "dishes": dishes_brief([dishes.dish_out(session, d, stocks) for d in made]),
+        "next": "The app shows these as cards with photos, recipes and what is at home. "
+        "Answer in one or two short sentences: the dishes by name, and ask whether to add "
+        "any to their food plan and put the missing ingredients in the cart. No recipes, "
+        "ingredient lists or steps unless they ask.",
+    }
+
+
+async def plan_dishes(ctx, args):
+    # Into the food plan, or (planned false) off it again
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    sources = photos.shared_sources()
+    done = []
+    for dish in dishes_by_name(ctx, args["names"]):
+        if args["planned"]:
+            dishes.plan_dish(session, hid, dish.id, ctx["now"])
+            await photos.report_use(sources, dish.photo)
+        else:
+            dishes.unplan_dish(session, hid, dish.id)
+        done.append(dish.name)
+    return {"planned" if args["planned"] else "taken_off": done}
+
+
+async def set_dish_people(ctx, args):
+    session = ctx["session"]
+    for dish in dishes_by_name(ctx, args["names"]):
+        dishes.set_people(session, ctx["household_id"], dish.id, args["people"])
+    return {"names": args["names"], "people": args["people"]}
+
+
+async def add_dish_ingredients(ctx, args):
+    # What the dishes need and is not at home, onto the list (also plans the dishes)
+    session = ctx["session"]
+    hid = ctx["household_id"]
+    if args["names"] is None:
+        chosen = [d for d in dishes.shown_dishes(session, hid) if d.status == "planned"]
+        if not chosen:
+            raise ValueError("No dish on the board is in the food plan yet: name the dishes")
+    else:
+        chosen = dishes_by_name(ctx, args["names"])
+    for dish in chosen:
+        dishes.plan_dish(session, hid, dish.id, ctx["now"])
+    result = await dishes.add_missing(
+        session, gateways(ctx), hid, chosen, now=ctx["now"], today=ctx["today"]
+    )
+    result["next"] = (
+        "They are on the list for the next cart; nothing is ordered. Say what was added and "
+        "anything not added, briefly."
+    )
+    return result
+
+
+async def food_plan(ctx, args):
+    plan = dishes.food_plan(ctx["session"], ctx["household_id"], ctx["today"])
+    return {
+        "planned": [
+            {**brief, "day": d["day"], "title": d["title"]}
+            for brief, d in zip(dishes_brief(plan["planned"]), plan["planned"], strict=True)
+        ],
+        "recently_cooked": [d["name"] for d in plan["cooked"]],
+    }
+
+
+async def mark_dish_cooked(ctx, args):
+    dish = dishes.find_dish(ctx["session"], ctx["household_id"], args["name"])
+    done = dishes.mark_cooked(
+        ctx["session"], ctx["household_id"], dish.id, ctx["today"], ctx["now"], args["used"]
+    )
+    return {
+        "name": done.name,
+        "taken_off": [f"{u['text']} {u['name']}" for u in done.used],
+        "next": "Spices, salt and oil are kept as they are. They can undo it on the Meals page.",
+    }
+
+
+# --------------------------------------------------
+# 7. TOOL SCHEMAS
 # --------------------------------------------------
 # Strict schemas, as OpenAI needs them: every property is required, optional ones may be
 # null ("not given"), and no extra keys are allowed.
@@ -616,16 +1090,24 @@ CART_LINES["items"] = params(
     quantity=field("integer", "Packs, at least 1"),
 )
 
+ZEPTO_LINES = field("array", "Exact cart lines; null to use the plan", null=True)
+ZEPTO_LINES["items"] = params(
+    variant_id=field("string", "From search_zepto or an earlier Zepto cart"),
+    quantity=field("integer", "Packs, at least 1"),
+)
+ZEPTO_ORDER = field("integer", "order_id from build_zepto_cart")
+
 
 # --------------------------------------------------
-# 6. ALL TOOLS
+# 8. ALL TOOLS
 # --------------------------------------------------
 
 TOOLS = [
     {
         "name": "household_overview",
-        "description": "Who lives here, the order schedule, budget, guests or people away, and "
-        "whether Swiggy is connected. Call it first when you need the household's settings.",
+        "description": "Who lives here, the order schedule, budget, guests or people away, "
+        "which store orders go to, and whether Swiggy and Zepto are connected. Call it first "
+        "when you need the household's settings.",
         "parameters": params(),
         "run": household_overview,
     },
@@ -801,10 +1283,14 @@ TOOLS = [
     },
     {
         "name": "show_products",
-        "description": "Find Swiggy products for what the household asks about: what a dish or "
-        "meal needs, or a few things they want. One product per thing, shown on the app's board "
-        "as cards with photos; what is at home or already on the list is marked. It replaces "
-        "the last board and adds nothing to the list.",
+        "description": "Find products, at the store orders go to (Swiggy or Zepto), for what "
+        "the household asks about: what a dish or meal needs, or a few things they want, also "
+        "a particular product they name (call it again each time; an earlier board may be "
+        "closed). For a brand or kind with no variant, use show_range. One "
+        "product per thing, shown on the app's board as cards with photos; what is at home or "
+        "already on the list is marked. It replaces the last board and adds nothing to the "
+        "list. On Zepto, the first search in a conversation also looks at the past "
+        "products.",
         "parameters": params(
             title=field("string", "What it is for, short, e.g. White sauce pasta"),
             items={
@@ -814,8 +1300,9 @@ TOOLS = [
                     name=field("string", "The thing as a shopper buys it, short, e.g. Butter"),
                     query=field(
                         "string",
-                        "Search words when the name alone is vague, e.g. penne pasta; null "
-                        "to search by the name",
+                        "Search words: on Zepto, the exact name from "
+                        f"{USUAL_TOOL} when one matches; else words when the name alone is "
+                        "vague, e.g. penne pasta; null to search by the name",
                         null=True,
                     ),
                     packs=field(
@@ -836,6 +1323,30 @@ TOOLS = [
         "run": show_products,
     },
     {
+        "name": "show_range",
+        "description": "Show every product the store (Swiggy or Zepto) has for one brand or "
+        "kind the household names without a particular variant, e.g. magnum, cornetto, "
+        f"basmati rice: up to {picks.MAX_WANTED} cards on the app's board, the closest "
+        "names first. Call it again each time; an earlier board may be closed. It replaces "
+        "the last board and adds nothing to the list. On Zepto, the first search in a "
+        "conversation also looks at the past products.",
+        "parameters": params(
+            title=field("string", "The brand or kind, short, e.g. Magnum ice cream"),
+            query=field(
+                "string",
+                "Search words: the brand or kind as the store sells it, e.g. Magnum",
+            ),
+            follow_ups={
+                "type": "array",
+                "description": f"Up to {MAX_FOLLOW_UPS} short things the household might say "
+                f"next, in their words, at most {FOLLOW_UP_LENGTH} characters, e.g. Only "
+                "chocolate ones; the app shows them as buttons. [] for none.",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": show_range,
+    },
+    {
         "name": "add_to_list",
         "description": "Put picks from the board on the household's list, only when they ask "
         '("add them", "add the butter"). Added picks go into the next cart built from the '
@@ -851,8 +1362,18 @@ TOOLS = [
         "run": add_to_list,
     },
     {
+        "name": "set_packs",
+        "description": "Change how many packs of a product on the board or the list to buy "
+        '("make it 3 packs of butter"). Plan items are worked out by the plan instead.',
+        "parameters": params(
+            name=field("string", "The pick's `for` name or product name"),
+            packs=field("integer", f"Packs, 1 to {picks.MAX_PACKS}"),
+        ),
+        "run": set_packs,
+    },
+    {
         "name": "remove_from_list",
-        "description": "Take Swiggy picks the household added off the list again.",
+        "description": "Take picks the household added off the list again.",
         "parameters": params(
             names={
                 "type": "array",
@@ -861,6 +1382,143 @@ TOOLS = [
             },
         ),
         "run": remove_from_list,
+    },
+    {
+        "name": "suggest_dishes",
+        "description": 'Dish ideas for a meal or a party ("5 guests on Saturday, I need snacks"): '
+        f"up to {dishes.MAX_DISHES} dishes with your own recipes, shown in the app as cards with "
+        "photos, the recipe scaled to everyone eating, and which ingredients are at home. It "
+        "replaces the last ideas; dishes in the food plan stay. Nothing is bought or planned.",
+        "parameters": params(
+            title=field("string", "The occasion, short, e.g. Party snacks"),
+            day=field(
+                "string", f"The day it is for, as {DATE}; null if they did not say", null=True
+            ),
+            meal=field("string", "Which meal; null if unclear", null=True, enum=list(dishes.MEALS)),
+            guests=field(
+                "integer", "People coming on top of the household (0 for just the household)"
+            ),
+            dishes={
+                "type": "array",
+                "description": f"Different dishes that suit what they asked (diet, time), "
+                f"at most {dishes.MAX_DISHES}",
+                "items": params(
+                    name=field("string", "The dish's usual name, e.g. Paneer tikka"),
+                    kind=field("string", "e.g. Starter, Main, Side, Sweet, Drink", null=True),
+                    minutes=field("integer", "Cooking time in minutes", null=True),
+                    time_note=field(
+                        "string", "Waiting time to plan for, e.g. 1 hour to marinate", null=True
+                    ),
+                    tags={
+                        "type": "array",
+                        "description": "Up to 4 short facts, e.g. Vegetarian, Jain, Kid-friendly, "
+                        "No deep-frying",
+                        "items": {"type": "string"},
+                    },
+                    serves=field("integer", "People the amounts below are for"),
+                    ingredients={
+                        "type": "array",
+                        "description": "Every ingredient with its amount for `serves` people",
+                        "items": params(
+                            name=field("string", "As a shopper buys it, e.g. Paneer, Onion"),
+                            amount=field("number", "How much; null for to taste", null=True),
+                            unit=field(
+                                "string",
+                                f"Prefer {UNITS} (pc for things counted, like onions) so it can be "
+                                "checked against the pantry; tbsp, tsp or cup only for small "
+                                "amounts; null with amount null",
+                                null=True,
+                            ),
+                            staple=field(
+                                "boolean",
+                                "True for salt, water, oil and everyday spices: kept at home, "
+                                "never bought",
+                            ),
+                        ),
+                    },
+                    steps={
+                        "type": "array",
+                        "description": "The method, one short step each",
+                        "items": {"type": "string"},
+                    },
+                ),
+            },
+            follow_ups={
+                "type": "array",
+                "description": f"Up to {MAX_FOLLOW_UPS} short things they might say next, at most "
+                f"{FOLLOW_UP_LENGTH} characters, e.g. Show lunch ideas, Make it Jain. [] for none.",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": suggest_dishes,
+    },
+    {
+        "name": "plan_dishes",
+        "description": "Put dishes from the ideas into the household's food plan when they choose "
+        "them, or take them off the plan (planned false).",
+        "parameters": params(
+            names={
+                "type": "array",
+                "description": "The dishes' names",
+                "items": {"type": "string"},
+            },
+            planned=field("boolean", "True to plan them, false to take them off the plan"),
+        ),
+        "run": plan_dishes,
+    },
+    {
+        "name": "set_dish_people",
+        "description": 'Cook dishes for a different number of people ("make it for 12"); the '
+        "recipe amounts follow.",
+        "parameters": params(
+            names={
+                "type": "array",
+                "description": "The dishes' names",
+                "items": {"type": "string"},
+            },
+            people=field("integer", f"Everyone eating, 1 to {dishes.MAX_PEOPLE}"),
+        ),
+        "run": set_dish_people,
+    },
+    {
+        "name": "add_dish_ingredients",
+        "description": "Only when they ask: put what the dishes need and is not at home on the "
+        "list, from the store orders go to (enough packs for the amounts); it also plans the "
+        "dishes. Nothing is ordered. On Zepto it uses their past-order product names itself.",
+        "parameters": params(
+            names={
+                "type": ["array", "null"],
+                "description": "The dishes' names; null for the planned dishes on the board",
+                "items": {"type": "string"},
+            },
+        ),
+        "run": add_dish_ingredients,
+    },
+    {
+        "name": "food_plan",
+        "description": "The household's food plan: dishes planned (with day and what is still to "
+        "buy) and the ones cooked lately.",
+        "parameters": params(),
+        "run": food_plan,
+    },
+    {
+        "name": "mark_dish_cooked",
+        "description": "When they say they cooked a planned dish: takes its ingredients off the "
+        "pantry (staples are kept). If they say they used a different amount of something, give "
+        "it in used.",
+        "parameters": params(
+            name=field("string", "The dish's name"),
+            used={
+                "type": ["array", "null"],
+                "description": "Only ingredients used differently from the recipe; null if none",
+                "items": params(
+                    name=field("string", "The ingredient as the recipe names it"),
+                    amount=field("number", "How much was really used (0 if none)"),
+                    unit=field("string", UNITS),
+                ),
+            },
+        ),
+        "run": mark_dish_cooked,
     },
     {
         "name": "build_cart",
@@ -895,6 +1553,117 @@ TOOLS = [
         "description": "What happened to an order attempt, and its delivery once placed.",
         "parameters": params(checkout_id=field("integer", "checkout_id from build_cart")),
         "run": order_status,
+    },
+    {
+        "name": "zepto_status",
+        "description": "Whether Zepto is connected and where it delivers.",
+        "parameters": params(),
+        "run": zepto_status,
+    },
+    {
+        "name": USUAL_TOOL,
+        "description": "The products the household ordered on Zepto before, most ordered "
+        "first. Zepto asks for this before any Zepto search, once per conversation; the "
+        "first search does it on its own when this was not called.",
+        "parameters": params(),
+        "run": zepto_usual_products,
+    },
+    {
+        "name": "search_zepto",
+        "description": "Search Zepto for one product at the household's store, to link it "
+        "to an item. It shows the household nothing: to show products, use show_products "
+        "or show_range.",
+        "parameters": params(
+            query=field(
+                "string",
+                f"A concrete product, e.g. toned milk, or the exact name from {USUAL_TOOL}; "
+                "never the household's words as they are",
+            ),
+        ),
+        "run": search_zepto,
+    },
+    {
+        "name": "link_zepto_product",
+        "description": "Make a Zepto product the one boards use for an item. Only after the "
+        "household picked it or agreed to your pick.",
+        "parameters": params(
+            item=ITEM,
+            name=field("string", "The product's name as search_zepto gave it"),
+            variant_id=field("string", "variant_id from search_zepto"),
+            pack_amount=field("number", "Pack size from search_zepto"),
+            pack_unit=field("string", "Pack unit from search_zepto"),
+        ),
+        "run": link_zepto_product,
+    },
+    {
+        "name": "build_zepto_cart",
+        "description": "Fill the household's Zepto cart and review it. It replaces whatever "
+        "is in their Zepto cart. With lines null it uses the plan and the Zepto picks they "
+        "added; with lines it uses exactly those. Nothing is ordered.",
+        "parameters": params(
+            cover_days=field("integer", COVER_DAYS, null=True),
+            lines=ZEPTO_LINES,
+        ),
+        "run": build_zepto_cart,
+    },
+    {
+        "name": "zepto_payment_options",
+        "description": "How the household can pay Zepto for the cart now (Pantrio uses cash "
+        "on delivery only, for now). Call it before every Zepto proposal and ask them.",
+        "parameters": params(),
+        "run": zepto_payment_options,
+    },
+    {
+        "name": "propose_zepto_order",
+        "description": "Get Zepto's preview of the reviewed cart and ask the household to "
+        "confirm it. It does NOT place the order: the household's tap on Confirm does. When "
+        "Zepto needs a drop zone, it returns the slots instead.",
+        "parameters": params(
+            order_id=ZEPTO_ORDER,
+            payment_choice=field("string", "The id of the option the household chose"),
+        ),
+        "run": propose_zepto_order,
+    },
+    {
+        "name": "choose_zepto_drop_zone",
+        "description": "Tell Zepto where to drop the order: only a slot Zepto offered and the "
+        "household chose.",
+        "parameters": params(
+            order_id=ZEPTO_ORDER,
+            slot=field("string", "One of the slots propose_zepto_order returned, as given"),
+        ),
+        "run": choose_zepto_drop_zone,
+    },
+    {
+        "name": "zepto_order_status",
+        "description": "What happened to a Zepto order attempt. Delivery tracking is in the "
+        "Zepto app.",
+        "parameters": params(order_id=ZEPTO_ORDER),
+        "run": zepto_order_status,
+    },
+    {
+        "name": "settle_zepto_order",
+        "description": "Only for an unclear Zepto order, after the household looked in the "
+        "Zepto app: record whether it went through.",
+        "parameters": params(
+            order_id=ZEPTO_ORDER,
+            placed=field("boolean", "True if they saw the order in the Zepto app"),
+        ),
+        "run": settle_zepto_order,
+    },
+    {
+        "name": "import_zepto_orders",
+        "description": "Bring the household's delivered Zepto orders into purchases and stock "
+        "(read-only; up to 20 new orders a run).",
+        "parameters": params(),
+        "run": import_zepto_orders,
+    },
+    {
+        "name": "zepto_products_to_link",
+        "description": "Products from past Zepto orders not matched to a pantry item yet, most "
+        "bought first.",
+        "parameters": params(),
+        "run": zepto_products_to_link,
     },
     {
         "name": "import_swiggy_orders",

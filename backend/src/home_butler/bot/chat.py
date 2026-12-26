@@ -8,16 +8,34 @@ from home_butler.agent.model import AgentBusyError, AgentNotReadyError, AgentUna
 from home_butler.bot import members
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.core.money import to_rupees
+from home_butler.core.text import name_key
 from home_butler.db.models import CheckoutStatus, ConfirmationStatus
-from home_butler.households.service import household_today
+from home_butler.households.service import (
+    PHONE_RULE,
+    STORES,
+    NoPhoneError,
+    OtherStoreError,
+    get_household,
+    household_today,
+    phone_label,
+    set_phone,
+    set_store,
+)
 from home_butler.inputs import readings
 from home_butler.inputs.speech import SPEAK_LIMIT
+from home_butler.meals import dishes
 from home_butler.pantry import items
-from home_butler.swiggy import accounts, addresses, connect, picks
+from home_butler.shopping import picks
+from home_butler.swiggy import accounts, addresses, connect
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.oauth import OAuthError
-from home_butler.swiggy.tools import SwiggyAuthError, SwiggyError
+from home_butler.swiggy.tools import SwiggyAuthError, SwiggyError, SwiggyForbiddenError
 from home_butler.web import auth
+from home_butler.zepto import accounts as zepto_accounts
+from home_butler.zepto import addresses as zepto_addresses
+from home_butler.zepto import connect as zepto_connect
+from home_butler.zepto.oauth import OAuthError as ZeptoOAuthError
+from home_butler.zepto.tools import ZeptoAuthError, ZeptoError, ZeptoForbiddenError
 
 # What the bot says and does, without Telegram itself (telegram_app.py does the sending).
 #
@@ -25,7 +43,7 @@ from home_butler.web import auth
 # A reply out is a dict: {"text", "buttons"}; buttons is a list of (label, data) pairs,
 # where data starting with https:// makes a link button. "stacked": True puts one per row.
 # deps is a dict: {"get_model", "get_transcriber", "get_speaker", "get_photo_reader",
-# "get_frames", "gateway", "locks", "admins", "bot_username"}.
+# "get_frames", "gateway", "zepto", "locks", "admins", "bot_username"}.
 # A reply may also have "voice": MP3 bytes sent as a voice note with it.
 
 log = logging.getLogger("home_butler.bot")
@@ -37,6 +55,9 @@ HELP = (
     "Talk to me like a person: tell me what you have, what ran out, or ask for this "
     "week's list. I place an order only after you tap Confirm.\n\n"
     "/swiggy - connect Swiggy Instamart, or change the delivery address\n"
+    "/zepto - connect Zepto, or change the delivery address\n"
+    "/store - choose the store orders go to\n"
+    "/phone - the phone number shown on your orders\n"
     "/invite - a one-time link for someone in your home\n"
     "/link - use me in this family group\n"
     "/new - start a fresh chat\n"
@@ -50,6 +71,7 @@ ADMIN_START = "Welcome! Start your household with /newhousehold <name>, e.g. /ne
 CHECK_PAYMENT = "I've paid - check"
 WEB_LOGIN = "login_"  # /start login_<code> comes from the web app's login page
 CONNECT_SWIGGY = "Connect Swiggy"
+CONNECT_ZEPTO = "Connect Zepto"
 LINK_REQUEST = "Help me match the products from my Swiggy orders to my pantry items."
 BUTTON_TEXT = 60  # characters of an address shown on its button
 
@@ -145,6 +167,22 @@ async def on_command(session, deps, msg, command, args, now):
             return [reply("Send /swiggy to me in a private chat.")]
         return await swiggy_command(session, deps, member, msg["chat_id"], now)
 
+    if command == "zepto":
+        if msg["is_group"]:
+            # A login link posted in a group could be used by anyone there
+            return [reply("Send /zepto to me in a private chat.")]
+        return await zepto_command(session, deps, member, msg["chat_id"], now)
+
+    if command == "store":
+        if msg["is_group"]:
+            return [reply("Send /store to me in a private chat.")]
+        return [store_question(member.household.store)]
+
+    if command == "phone":
+        if msg["is_group"]:
+            return [reply("Send /phone to me in a private chat.")]
+        return [phone_command(session, member.household_id, args)]
+
     if command == "new":
         chat = members.chat_for_message(session, msg["chat_id"], msg["is_group"], user_id, now)
         if chat is None:
@@ -153,6 +191,20 @@ async def on_command(session, deps, msg, command, args, now):
         return [reply("Fresh start. What do you need?")]
 
     return [reply(HELP)]
+
+
+def phone_command(session, household_id, args):
+    # "/phone" shows the saved number; "/phone 98450 12345" saves one
+    if not args:
+        saved = phone_label(get_household(session, household_id).phone)
+        if saved is None:
+            return reply(f"No phone number saved yet. Send /phone and your number. {PHONE_RULE}.")
+        return reply(f"Orders show {saved}. To change it, send /phone and the new number.")
+    try:
+        household = set_phone(session, household_id, " ".join(args))
+    except ValueError as exc:
+        return reply(f"{exc}.")
+    return reply(f"Saved. Your orders show {phone_label(household.phone)}.")
 
 
 def web_login_question(member, msg, code):
@@ -299,7 +351,7 @@ async def agent_turn(session, deps, chat, text, now):
         turn = await run_turn(
             session,
             deps["get_model"](),
-            deps["gateway"],
+            {"swiggy": deps["gateway"], "zepto": deps["zepto"]},
             deps["locks"],
             household_id=chat.household_id,
             text=text,
@@ -323,18 +375,29 @@ async def agent_turn(session, deps, chat, text, now):
         board = picks_reply(session, chat.household_id)
         if board is not None:
             replies.append(board)
+    if turn["dishes_shown"]:
+        ideas = dishes_reply(session, chat.household_id, now)
+        if ideas is not None:
+            replies.append(ideas)
     for proposal in turn["proposals"]:
         if proposal.id not in shown:
-            replies.append(proposal_reply(proposal))
-    needs = turn["swiggy_needs"]
-    if needs and chat.is_group:
-        replies.append(reply("Send /swiggy to me in a private chat to set up Swiggy."))
-    elif needs == "login":
-        replies.append(reply("Swiggy needs you to log in.", [(CONNECT_SWIGGY, "swiggy:login")]))
-    elif needs == "address":
-        buttons = [("Choose address", "swiggy:addresses")]
-        replies.append(reply("Choose where Swiggy delivers.", buttons))
+            phone = get_household(session, chat.household_id).phone
+            replies.append(proposal_reply(proposal, phone))
+    replies.extend(setup_replies(chat, "swiggy", turn["swiggy_needs"]))
+    replies.extend(setup_replies(chat, "zepto", turn["zepto_needs"]))
     return replies
+
+
+def setup_replies(chat, store, needs):
+    # A button under the reply when a tool found the store logged out or without an address
+    name = STORES[store]
+    if needs is None:
+        return []
+    if chat.is_group:
+        return [reply(f"Send /{store} to me in a private chat to set up {name}.")]
+    if needs == "login":
+        return [reply(f"{name} needs you to log in.", [(f"Connect {name}", f"{store}:login")])]
+    return [reply(f"Choose where {name} delivers.", [("Choose address", f"{store}:addresses")])]
 
 
 async def on_agent_request(session, deps, msg, text, now):
@@ -346,16 +409,18 @@ async def on_agent_request(session, deps, msg, text, now):
     return await agent_turn(session, deps, chat, text, now)
 
 
-def pick_line(pick):
+def pick_line(pick, store_name):
     # One pick of the board as a line of text
     if pick["status"] == "ordered":
         return f"✓ {pick['wanted']}: ordered"
     if pick["state"] == "not_found":
-        return f"• {pick['wanted']}: not found on Swiggy"
+        return f"• {pick['wanted']}: not found on {store_name}"
     if pick["status"] == "suggested" and pick["state"] in ("at_home", "on_list"):
         return f"• {pick['wanted']}: {pick['note']}"
 
     text = f"{pick['wanted']}: {pick['name']}"
+    if name_key(pick["wanted"]) == name_key(pick["name"] or ""):
+        text = pick["name"]  # a brand's range: the product is what was asked for
     if pick["size"]:
         text += f", {pick['size']}"
     if pick["price_paise"] is not None:
@@ -375,21 +440,42 @@ def picks_reply(session, household_id):
     lines = [board["title"]]
     to_add = 0
     for pick in board["picks"]:
-        lines.append(pick_line(pick))
+        lines.append(pick_line(pick, board["store_name"]))
         if pick["status"] == "suggested" and pick["state"] == "to_buy" and pick["in_stock"]:
             to_add += 1
     buttons = None
-    if to_add:
+    if to_add and not board["range"]:  # a brand's range: they choose, or ask the agent
         buttons = [(f"Add all {to_add} to the list", f"picks:addall:{board['picks'][0]['id']}")]
     return reply("\n".join(lines), buttons)
 
 
-def proposal_reply(proposal):
+def dishes_reply(session, household_id, now):
+    # The dish ideas as a message; recipes and photos are in the app's Shop and Meals pages
+    board = dishes.board(session, household_id, household_today(session, household_id, now))
+    if board is None:
+        return None
+    lines = [f"{board['title']} · for {board['people']}"]
+    for dish in board["dishes"]:
+        text = f"• {dish['name']}"
+        if dish["minutes"]:
+            text += f" · {dish['minutes']} min"
+        text += f" · {dish['at_home']} of {dish['total']} at home"
+        lines.append(text)
+    lines.append("Recipes and photos are in the app. Say which to plan or what to add.")
+    return reply("\n".join(lines))
+
+
+def proposal_reply(proposal, phone):
     buttons = [
         ("Confirm order", f"order:confirm:{proposal.id}"),
         ("Decline", f"order:decline:{proposal.id}"),
     ]
-    return reply(f"Order to confirm:\n{proposal.summary}", buttons)
+    if phone:
+        contact = f"Phone: {phone_label(phone)}"
+    else:
+        contact = "Phone: not saved yet. Send /phone and your number before you confirm."
+    text = f"Order to confirm:\n{proposal.summary}\n{contact}\nThe full preview is in the app."
+    return reply(text, buttons)
 
 
 # --------------------------------------------------
@@ -407,6 +493,18 @@ async def on_button(session, deps, msg, data, now):
             return {"answer": short(exc), "reply": reply(str(exc))}
         text = "You are logged in on the web. Go back to your browser."
         return {"answer": "Logged in", "reply": reply(text)}
+
+    if data.startswith(("zepto:", "zaddr:")):
+        member = members.member_for_user(session, msg["user_id"])
+        if member is None or msg["is_group"]:
+            return {"answer": "Send /zepto to me in a private chat", "reply": None}
+        return await zepto_button(session, deps, member, msg["chat_id"], data, now)
+
+    if data.startswith("store:"):
+        member = members.member_for_user(session, msg["user_id"])
+        if member is None or msg["is_group"]:
+            return {"answer": "Send /store to me in a private chat", "reply": None}
+        return store_button(session, member, data.removeprefix("store:"))
 
     if data.startswith(("swiggy:", "swaddr:")):
         member = members.member_for_user(session, msg["user_id"])
@@ -439,7 +537,10 @@ def picks_button(session, household_id, first_pick_id, now):
     shown = picks.shown_picks(session, household_id)
     if not shown or shown[0].id != first_pick_id:
         return {"answer": "A newer list of products replaced this one", "reply": None}
-    added = picks.add_all(session, household_id, now)
+    try:
+        added = picks.add_all(session, household_id, now)
+    except OtherStoreError as exc:
+        return {"answer": short(exc), "reply": None}
     session.commit()
     answer = f"Added {counted(len(added), 'item', 'items')} to the list"
     return {"answer": answer, "reply": picks_reply(session, household_id)}
@@ -484,21 +585,37 @@ async def order_button(session, deps, household_id, action, proposal_id, now):
 
     try:
         proposal, outcome = await confirmations.confirm(
-            session, deps["gateway"], household_id, proposal_id, now
+            session,
+            {"swiggy": deps["gateway"], "zepto": deps["zepto"]},
+            household_id,
+            proposal_id,
+            now,
         )
+    except (OtherStoreError, NoPhoneError) as exc:
+        # They order from another store now, or no phone number is saved: nothing was
+        # sent, the buttons stay
+        return {"answer": short(exc), "reply": None}
     except ConflictError as exc:
         # Already decided, maybe by someone else in the family
         session.refresh(proposal)
         return {"answer": short(exc), "reply": decided_reply(proposal)}
-    except (ValueError, SwiggyError, OAuthError, httpx2.HTTPError) as exc:
+    except (
+        ValueError,
+        SwiggyError,
+        OAuthError,
+        ZeptoError,
+        ZeptoOAuthError,
+        httpx2.HTTPError,
+    ) as exc:
         log.info("Order button refused: %s", type(exc).__name__)
         session.refresh(proposal)
         if proposal.status == ConfirmationStatus.PENDING:
-            # Nothing reached Swiggy: the buttons stay so they can try again
+            # Nothing reached the store: the buttons stay so they can try again
             return {"answer": short(exc), "reply": None}
         return {"answer": "Not placed", "reply": decided_reply(proposal)}
 
-    return {"answer": "Sent to Swiggy", "reply": order_reply(proposal, outcome)}
+    answer = f"Sent to {STORES[proposal.store]}"
+    return {"answer": answer, "reply": order_reply(proposal, outcome)}
 
 
 async def payment_button(session, deps, household_id, checkout_id, now):
@@ -517,13 +634,18 @@ async def payment_button(session, deps, household_id, checkout_id, now):
 
 
 def order_reply(proposal, outcome):
-    # Swiggy's own words are shown as they came
+    # The store's own words are shown as they came
     checkout = outcome["checkout"]
     lines = [proposal.summary, "", f"Order {checkout.status}."]
     if outcome["message"]:
         lines.append(outcome["message"])
 
     buttons = None
+    if proposal.store == "zepto":
+        # Cash on delivery: nothing to pay now; tracking is in the Zepto app
+        if checkout.status == CheckoutStatus.PLACED and checkout.order_ref:
+            lines.append(f"Zepto order: {checkout.order_ref}")
+        return reply("\n".join(lines), buttons)
     if checkout.status == CheckoutStatus.AWAITING_PAYMENT:
         if checkout.payment_url:
             lines.append(f"Pay here: {checkout.payment_url}")
@@ -595,6 +717,8 @@ async def address_question(session, gateway, household_id, now, changing=False):
         found = await addresses.list_addresses(session, gateway, household_id, now=now)
     except SwiggyAuthError:
         return reply("Swiggy needs you to log in again.", [(CONNECT_SWIGGY, "swiggy:login")])
+    except SwiggyForbiddenError as exc:
+        return reply(f"{exc}.")
     except (SwiggyError, OAuthError, httpx2.HTTPError) as exc:
         log.info("Swiggy addresses not read: %s", type(exc).__name__)
         return reply("Swiggy could not be reached. Try /swiggy again in a minute.")
@@ -670,7 +794,161 @@ async def address_button(session, gateway, member, key, now):
     except SwiggyAuthError:
         text = "Swiggy needs you to log in again."
         return {"answer": "Log in again", "reply": reply(text, [(CONNECT_SWIGGY, "swiggy:login")])}
+    except SwiggyForbiddenError as exc:
+        return {"answer": "Swiggy refused", "reply": reply(f"{exc}.")}
     except (SwiggyError, OAuthError, httpx2.HTTPError):
         return {"answer": "Swiggy could not be reached; try again", "reply": None}
     label = account.address_label or "that address"
     return {"answer": "Saved", "reply": reply(f"Done. Swiggy orders go to {label}.")}
+
+
+# --------------------------------------------------
+# 5. WHICH STORE ORDERS GO TO
+# --------------------------------------------------
+# /store and its buttons; the web app has the same choice in its store menu.
+
+
+def store_question(chosen):
+    buttons = []
+    for key, name in STORES.items():
+        label = f"✓ {name}" if key == chosen else name
+        buttons.append((label, f"store:{key}"))
+    return reply(f"Orders go to {STORES[chosen]}. Choose the store:", buttons)
+
+
+def store_button(session, member, store):
+    if store not in STORES:
+        return {"answer": "This button is not used any more", "reply": None}
+    set_store(session, member.household_id, store)
+    name = STORES[store]
+    text = f"Done. Orders go to {name}."
+    if store == "zepto":
+        text += " Ordering through Zepto is being built and comes next."
+    return {"answer": f"Orders go to {name}", "reply": reply(text)}
+
+
+# --------------------------------------------------
+# 6. CONNECTING ZEPTO
+# --------------------------------------------------
+# /zepto and its buttons. The login itself happens on Zepto's page; when it finishes,
+# the app calls zepto_connected_replies and sends them to the chat it was started from.
+
+
+async def zepto_command(session, deps, member, chat_id, now):
+    gateway = deps["zepto"]
+    account = zepto_accounts.find_account(session, member.household_id)
+    if account is None:
+        return [await zepto_login_reply(session, gateway, member, chat_id, now)]
+    if not account.address_id:
+        return [await zepto_address_question(session, gateway, member.household_id, now)]
+    text = f"Zepto is connected. Orders go to {account.address_label or 'your saved address'}."
+    buttons = [("Change address", "zepto:addresses"), ("Log in again", "zepto:login")]
+    return [reply(text, buttons)]
+
+
+async def zepto_login_reply(session, gateway, member, chat_id, now):
+    try:
+        url = await zepto_accounts.start_login(
+            session, gateway, member.household_id, now=now, telegram_chat_id=chat_id
+        )
+    except NotReadyError as exc:
+        return reply(f"Zepto is not set up yet: {exc}")
+    except (ZeptoOAuthError, httpx2.HTTPError) as exc:
+        log.info("Zepto login not started: %s", type(exc).__name__)
+        return reply("Zepto could not be reached. Try /zepto again in a minute.")
+
+    minutes = int(zepto_accounts.LOGIN_TIMEOUT.total_seconds() // 60)
+    text = (
+        "Tap the button and log in with your phone number and the OTP Zepto sends. "
+        f"The button works for {minutes} minutes."
+    )
+    if zepto_connect.works_only_here(gateway):
+        text += "\n\nFor now, open it in a browser on the computer that runs Pantrio."
+    return reply(text, [("Log in to Zepto", url)])
+
+
+async def zepto_address_question(session, gateway, household_id, now, changing=False):
+    # Saved Zepto addresses as buttons; with only one, it is chosen by itself.
+    # changing: they asked to change it, so every address is shown even when one is chosen.
+    try:
+        found = await zepto_addresses.list_addresses(session, gateway, household_id, now=now)
+    except ZeptoAuthError:
+        return reply("Zepto needs you to log in again.", [(CONNECT_ZEPTO, "zepto:login")])
+    except ZeptoForbiddenError as exc:
+        return reply(f"{exc}.")
+    except (ZeptoError, ZeptoOAuthError, httpx2.HTTPError) as exc:
+        log.info("Zepto addresses not read: %s", type(exc).__name__)
+        return reply("Zepto could not be reached. Try /zepto again in a minute.")
+    return zepto_address_reply(session, household_id, found["addresses"], changing)
+
+
+def zepto_address_reply(session, household_id, found, changing=False):
+    account = zepto_accounts.find_account(session, household_id)
+    if account is not None and account.address_id and not (changing and len(found) > 1):
+        return reply(f"Orders go to {account.address_label or 'your saved address'}.")
+    if not found:
+        return reply(
+            "Your Zepto account has no saved address. Add one in the Zepto app, "
+            "then send /zepto again."
+        )
+    chosen = account.address_id if account else None
+    buttons = []
+    for address in found:
+        label = zepto_connect.address_text(address)[:BUTTON_TEXT]
+        if address["id"] == chosen:
+            label = f"✓ {label}"
+        buttons.append((label, f"zaddr:{zepto_connect.address_key(address['id'])}"))
+    return reply("Where should Zepto deliver?", buttons, stacked=True)
+
+
+def zepto_connected_replies(result):
+    # After the login: connected, then where it delivers
+    replies = [reply("Zepto is connected.")]
+    if result["addresses"] is None:
+        replies.append(reply("Zepto's addresses could not be read. Send /zepto to choose one."))
+    elif result["chosen"]:
+        replies.append(reply(f"Orders go to {result['chosen']}."))
+    elif not result["addresses"]:
+        replies.append(
+            reply(
+                "Your Zepto account has no saved address. Add one in the Zepto app, "
+                "then send /zepto again."
+            )
+        )
+    else:
+        buttons = []
+        for address in result["addresses"]:
+            label = zepto_connect.address_text(address)[:BUTTON_TEXT]
+            buttons.append((label, f"zaddr:{zepto_connect.address_key(address['id'])}"))
+        replies.append(reply("Where should Zepto deliver?", buttons, stacked=True))
+    return replies
+
+
+async def zepto_button(session, deps, member, chat_id, data, now):
+    gateway = deps["zepto"]
+    if data == "zepto:login":
+        login = await zepto_login_reply(session, gateway, member, chat_id, now)
+        return {"answer": "Log in on Zepto's page", "reply": login}
+    if data == "zepto:addresses":
+        question = await zepto_address_question(session, gateway, member.household_id, now, True)
+        return {"answer": "Your addresses", "reply": question}
+    if data.startswith("zaddr:"):
+        key = data.removeprefix("zaddr:")
+        return await zepto_address_button(session, gateway, member, key, now)
+    return {"answer": "This button is not used any more", "reply": None}
+
+
+async def zepto_address_button(session, gateway, member, key, now):
+    try:
+        account = await zepto_connect.choose_by_key(session, gateway, member.household_id, key, now)
+    except (NotFoundError, NotReadyError) as exc:
+        return {"answer": short(exc), "reply": reply(str(exc))}
+    except ZeptoAuthError:
+        text = "Zepto needs you to log in again."
+        return {"answer": "Log in again", "reply": reply(text, [(CONNECT_ZEPTO, "zepto:login")])}
+    except ZeptoForbiddenError as exc:
+        return {"answer": "Zepto refused", "reply": reply(f"{exc}.")}
+    except (ZeptoError, ZeptoOAuthError, httpx2.HTTPError):
+        return {"answer": "Zepto could not be reached; try again", "reply": None}
+    label = account.address_label or "that address"
+    return {"answer": "Saved", "reply": reply(f"Done. Zepto orders go to {label}.")}

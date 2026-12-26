@@ -32,6 +32,7 @@ def household_out(h):
         home_meals_per_day=h.home_meals_per_day,
         staple=h.staple,
         meals_out_per_week=h.meals_out_per_week,
+        phone=h.phone,
     )
 
 

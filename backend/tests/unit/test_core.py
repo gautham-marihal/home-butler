@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -88,3 +89,31 @@ def test_bot_tokens_never_reach_the_logs(capsys):
     assert "TEST-token_value" not in err
     assert "Request https://api.telegram.org/bot<hidden>/getMe failed" in err
     assert "HTTP Request" not in err
+
+
+def test_server_keeps_no_access_log(monkeypatch):
+    # Uvicorn's access log prints whole URLs, and a store's login callback carries a
+    # one-time code in its query: it stays off (requests are logged by path instead)
+    from home_butler import main
+
+    seen = {}
+    monkeypatch.setattr(main.uvicorn, "run", lambda *args, **kwargs: seen.update(kwargs))
+    main.run()
+    assert seen["access_log"] is False
+
+
+def test_only_the_last_turns_are_sent_to_the_model():
+    from home_butler.agent.conversation import HISTORY_TURNS, recent_history
+    from home_butler.db.models import AgentItemKind
+
+    def item(kind, n):
+        return SimpleNamespace(kind=kind, payload={"n": n})
+
+    items = []
+    for n in range(HISTORY_TURNS + 2):
+        items += [item(AgentItemKind.USER, n), item(AgentItemKind.TOOL_CALL, n)]
+        items += [item(AgentItemKind.TOOL_OUTPUT, n), item(AgentItemKind.ASSISTANT, n)]
+    sent = recent_history(items)
+    assert len(sent) == HISTORY_TURNS * 4  # whole turns: a call never loses its output
+    assert sent[0] == {"n": 2}
+    assert recent_history(items[:8]) == [i.payload for i in items[:8]]  # short: all of it

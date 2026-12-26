@@ -299,3 +299,13 @@ def test_purchase_restocks_and_shows_in_spending(client):
     assert len(client.get(f"/api/households/{hid}/purchases").json()) == 1
     assert client.delete(f"/api/purchases/{purchase['id']}").status_code == 204
     assert client.get(f"/api/items/{atta['id']}/stock-events").json() == []
+
+
+def test_household_phone_is_cleaned(client):
+    hid = make_home(client, 1)
+    saved = client.patch(f"/api/households/{hid}", json={"phone": "+91 90000 00001"})
+    assert saved.json()["phone"] == "9000000001"  # a test number, kept as 10 digits
+    wrong = client.patch(f"/api/households/{hid}", json={"phone": "12345"})
+    assert wrong.status_code == 422
+    cleared = client.patch(f"/api/households/{hid}", json={"phone": None})
+    assert cleared.json()["phone"] is None

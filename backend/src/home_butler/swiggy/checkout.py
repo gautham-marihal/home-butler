@@ -6,11 +6,11 @@ from sqlalchemy.orm import aliased
 
 from home_butler.core.errors import ConflictError
 from home_butler.db.models import CheckoutStatus, Item, Purchase, PurchaseSource, SwiggyCheckout
-from home_butler.households.service import household_today
+from home_butler.households.service import household_today, require_store
 from home_butler.spending.service import record_purchase
 from home_butler.swiggy.accounts import instamart
 from home_butler.swiggy.cart import UNSETTLED, fingerprint, get_checkout, refuse_if_unsettled
-from home_butler.swiggy.tools import SwiggyAuthError, SwiggyToolError
+from home_butler.swiggy.tools import SwiggyAuthError, SwiggyForbiddenError, SwiggyToolError
 
 # Placing the order, guarded the way Swiggy's docs require:
 # - only a reviewed cart, only with the household's explicit confirmation, only with a payment
@@ -179,6 +179,7 @@ async def place_order(session, gateway, household_id, checkout_id, payment_choic
     checkout = household_checkout(session, household_id, checkout_id)
     if checkout.status != CheckoutStatus.REVIEWED:
         raise ConflictError(f"This cart is {checkout.status}; build and review a new one")
+    require_store(session, household_id, "swiggy")
     refuse_if_unsettled(session, household_id)
     claim(session, checkout, now)
 
@@ -266,6 +267,12 @@ async def send_checkout(session, im, checkout, choice, now):
     except SwiggyAuthError:
         # Refused before it was processed
         message = "The Swiggy login expired before the order went out; log in and try again"
+        set_status(checkout, CheckoutStatus.FAILED, message)
+        session.commit()
+        return {"checkout": checkout, "message": message}
+    except SwiggyForbiddenError as exc:
+        # Refused before it was processed: nothing was placed
+        message = f"{exc}. Nothing was ordered"
         set_status(checkout, CheckoutStatus.FAILED, message)
         session.commit()
         return {"checkout": checkout, "message": message}

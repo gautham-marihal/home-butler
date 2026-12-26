@@ -37,3 +37,16 @@ export function byDaysLeft(rows: PantryRow[]) {
 }
 
 export const RUNNING_LOW_DAYS = 2;
+
+// The budget bar under this week's total: how much is left (or over), and how full the
+// bar is (0-100). Nothing when the household has no weekly budget.
+export function budgetLine(spentPaise: number, budgetPaise: number | null) {
+  if (budgetPaise === null || budgetPaise <= 0) return null;
+  const over = spentPaise > budgetPaise;
+  return {
+    budget: budgetPaise,
+    over,
+    gap: Math.abs(budgetPaise - spentPaise),
+    share: Math.min(100, Math.round((spentPaise / budgetPaise) * 100)),
+  };
+}

@@ -9,17 +9,18 @@ from mcp import MCPError
 from mcp_types import CallToolResult, TextContent
 
 from home_butler.db.models import CheckoutStatus, SwiggyCheckout
+from home_butler.pantry.packs import parse_pack
 from home_butler.pantry.units import BaseUnit
 from home_butler.swiggy import oauth
 from home_butler.swiggy.cart import cart_warnings, fingerprint
 from home_butler.swiggy.catalog import money, product_choices
 from home_butler.swiggy.checkout import payment_choices
 from home_butler.swiggy.history import order_day, order_moment
-from home_butler.swiggy.packs import parse_pack
 from home_butler.swiggy.recovery import compare
 from home_butler.swiggy.tools import (
     Instamart,
     SwiggyAuthError,
+    SwiggyForbiddenError,
     SwiggyRateLimitError,
     SwiggyToolError,
     SwiggyUnavailableError,
@@ -156,6 +157,8 @@ def test_no_data_at_all():
         (401, -32603, SwiggyAuthError),
         (None, -32001, SwiggyAuthError),
         (419, -32603, SwiggyAuthError),
+        (403, -32603, SwiggyForbiddenError),  # the login is fine, Swiggy says no
+        (None, -32003, SwiggyForbiddenError),
         (429, -32603, SwiggyRateLimitError),
         (None, -32000, SwiggyRateLimitError),
         (400, -32603, SwiggyToolError),
@@ -443,6 +446,18 @@ async def test_login_refreshed_once_then_reconnected():
     async with im:
         with pytest.raises(SwiggyAuthError):
             await im.call("get_addresses")
+
+
+@pytest.mark.anyio
+async def test_forbidden_is_not_a_login_problem():
+    # A 403 keeps the login: no renewal, no retry, and no "log in again"
+    im, scripted, _, renewals = scripted_instamart([SwiggyForbiddenError("403"), {"ok": 1}])
+    async with im:
+        with pytest.raises(SwiggyForbiddenError):
+            await im.call("get_addresses")
+    assert renewals == []
+    assert scripted.opened == ["token-0"]
+    assert "logging in again will not help" in classify(MCPError(-32603, "x"), 403, None).args[0]
 
 
 @pytest.mark.anyio

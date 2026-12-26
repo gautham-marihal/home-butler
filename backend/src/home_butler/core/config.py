@@ -16,10 +16,14 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/home_butler.db"
     log_level: str = "INFO"
 
-    # Swiggy Instamart MCP (login also needs the redirect URI and the encryption key)
+    # Zepto's MCP server (login also needs the redirect URI and the encryption key)
+    zepto_mcp_url: str = "https://mcp.zepto.co.in/mcp"
+    zepto_oauth_redirect_uri: str | None = None
+    token_encryption_key: SecretStr | None = None  # Fernet key for stored store logins
+
+    # Swiggy Instamart MCP (Pantrio works with Swiggy and Zepto)
     swiggy_mcp_url: str = "https://mcp.swiggy.com/im"
     swiggy_oauth_redirect_uri: str | None = None
-    token_encryption_key: SecretStr | None = None  # Fernet key for stored Swiggy tokens
 
     # The agent (OpenAI). The model is the household's choice, so there is no default.
     openai_api_key: SecretStr | None = None
@@ -30,6 +34,12 @@ class Settings(BaseSettings):
     elevenlabs_api_key: SecretStr | None = None
     elevenlabs_voice_id: str | None = None
     elevenlabs_model: str | None = None  # empty: ElevenLabs uses its own default model
+
+    # Dish photos for meal ideas: a photo from Unsplash when one shows the dish, else an
+    # AI picture with IMAGE_MODEL (OpenAI, the household's choice: no default), else none.
+    unsplash_access_key: SecretStr | None = None
+    image_model: str | None = None
+    dish_photo_dir: str = "./data/dish_photos"  # where AI pictures are kept
 
     # Telegram. Only the people in TELEGRAM_ADMIN_IDS (comma separated Telegram user ids)
     # can start a household from the bot; everyone else joins with an invite link.

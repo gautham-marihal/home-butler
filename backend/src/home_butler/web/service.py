@@ -1,8 +1,9 @@
 from collections import defaultdict
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
+from home_butler.agent import confirmations
 from home_butler.agent.conversation import run_turn
 from home_butler.bot import members
 from home_butler.core.errors import NotReadyError
@@ -12,12 +13,14 @@ from home_butler.db.models import (
     ConfirmationStatus,
     Item,
     SwiggyCheckout,
+    ZeptoOrder,
 )
-from home_butler.households.service import get_household
+from home_butler.households.service import STORES, get_household
+from home_butler.meals import dishes
 from home_butler.pantry.plan import build_plan
 from home_butler.pantry.units import amount_text
+from home_butler.shopping import picks
 from home_butler.spending.service import list_purchases, weekly_spending
-from home_butler.swiggy import picks
 
 # What the web app shows: the shopping list, the dashboard, and a chat turn.
 # Money is in paise (whole numbers); the page shows rupees.
@@ -31,10 +34,13 @@ RECENT_LIMIT = 10
 # --------------------------------------------------
 # 1. THE SHOPPING LIST
 # --------------------------------------------------
-# {"source": "cart" | "plan", "checkout_id", "groups": [{"category", "lines"}],
-#  "total_paise", "this_week_paise", "last_week_paise", "note", "proposals", "board"}
-# The list is the cart while an order waits for the household's OK, otherwise the plan
-# and the Swiggy picks the household added. "board" is the picks on show (or None).
+# {"source": "cart" | "plan", "store", "store_name" (where orders go now), "checkout_id",
+#  "cart_store", "cart_store_name", "fees_extra",
+#  "groups": [{"category", "lines"}], "total_paise", "this_week_paise", "last_week_paise",
+#  "note", "proposals", "board"}
+# The list is the cart (Swiggy or Zepto) while an order waits for the household's OK,
+# otherwise the plan and the picks the household added. "board" is the picks on show (or
+# None). A Zepto cart's total is the items at Zepto's prices: fees_extra says fees come on top.
 # Each line: {"name", "detail", "quantity", "price_paise", "pick_id", "image_url"};
 # pick_id is set on an added pick, which can be taken off the list.
 
@@ -63,11 +69,15 @@ def pending_proposals(session, household_id):
     return list(
         session.scalars(
             select(AgentConfirmation)
-            .join(SwiggyCheckout, SwiggyCheckout.id == AgentConfirmation.checkout_id)
+            .outerjoin(SwiggyCheckout, SwiggyCheckout.id == AgentConfirmation.checkout_id)
+            .outerjoin(ZeptoOrder, ZeptoOrder.id == AgentConfirmation.zepto_order_id)
             .where(
                 AgentConfirmation.household_id == household_id,
                 AgentConfirmation.status == ConfirmationStatus.PENDING,
-                SwiggyCheckout.status == CheckoutStatus.REVIEWED,
+                or_(
+                    SwiggyCheckout.status == CheckoutStatus.REVIEWED,
+                    ZeptoOrder.status == CheckoutStatus.REVIEWED,
+                ),
             )
             .order_by(AgentConfirmation.id)
         )
@@ -75,15 +85,18 @@ def pending_proposals(session, household_id):
 
 
 def proposals_out(proposals):
-    return [{"id": p.id, "summary": p.summary} for p in proposals]
+    out = []
+    for p in proposals:
+        out.append({"id": p.id, "summary": p.summary, "store": p.store})
+    return out
 
 
 def waiting_cart(session, proposals):
-    # The cart of the newest order waiting for an OK. A cart reviewed but never proposed
-    # (or declined) is not shown: the plan may have changed since.
+    # The cart (Swiggy checkout or Zepto order) of the newest order waiting for an OK. A
+    # cart reviewed but never proposed (or declined) is not shown: the plan may have changed.
     if not proposals:
         return None
-    return session.get(SwiggyCheckout, proposals[-1].checkout_id)
+    return confirmations.order_of(session, proposals[-1])
 
 
 def cart_list(session, checkout):
@@ -98,7 +111,12 @@ def cart_list(session, checkout):
         # Picks the household added keep their own group ("For white sauce pasta")
         category = line.get("group") or categories.get(line.get("item_id")) or OTHER
         by_category[category].append(
-            list_line(line["name"], line.get("variant"), line["quantity"], line.get("price_paise"))
+            list_line(
+                line["name"],
+                line.get("variant") or line.get("size"),
+                line["quantity"],
+                line.get("price_paise"),
+            )
         )
     return grouped(by_category)
 
@@ -121,7 +139,8 @@ def plan_list(statuses):
 
 
 def added_groups(session, household_id):
-    # Swiggy picks the household added, grouped by what they were for, after the plan
+    # Picks the household added (of the store it orders from), grouped by what they were
+    # for, after the plan
     by_title = defaultdict(list)
     for pick in picks.waiting_picks(session, household_id):
         price = pick.price_paise * pick.quantity if pick.price_paise is not None else None
@@ -138,25 +157,39 @@ def added_groups(session, household_id):
 
 def shopping_list(session, household_id, today):
     weeks = weekly_spending(session, household_id, today, 2)
+    store = get_household(session, household_id).store
     result = {
         "source": "plan",
+        "store": store,
+        "store_name": STORES[store],
         "checkout_id": None,
+        "cart_store": None,
+        "cart_store_name": None,
+        "fees_extra": False,
         "groups": [],
         "total_paise": None,
         "this_week_paise": weeks[0]["total_paise"],
         "last_week_paise": weeks[1]["total_paise"],
         "note": None,
         "board": picks.board(session, household_id),
+        "dishes": dishes.board(session, household_id, today),  # dish ideas on show, or None
     }
 
     proposals = pending_proposals(session, household_id)
     result["proposals"] = proposals_out(proposals)
     checkout = waiting_cart(session, proposals)
     if checkout is not None:
+        store = proposals[-1].store
         result["source"] = "cart"
         result["checkout_id"] = checkout.id
+        result["cart_store"] = store
+        result["cart_store_name"] = STORES[store]
         result["groups"] = cart_list(session, checkout)
-        result["total_paise"] = checkout.total_paise
+        if store == "zepto":
+            result["total_paise"] = checkout.items_paise
+            result["fees_extra"] = True
+        else:
+            result["total_paise"] = checkout.total_paise
         return result
 
     try:
@@ -239,7 +272,7 @@ def dashboard(session, household_id, today):
 # --------------------------------------------------
 
 
-async def web_turn(session, model, gateway, locks, member, text, now):
+async def web_turn(session, model, gateways, locks, member, text, now):
     # The web app shares the conversation of the person's private chat with the bot
     user_id = member.telegram_user_id
     chat = members.chat_for_message(session, user_id, False, user_id, now)
@@ -248,7 +281,7 @@ async def web_turn(session, model, gateway, locks, member, text, now):
     turn = await run_turn(
         session,
         model,
-        gateway,
+        gateways,
         locks,
         household_id=chat.household_id,
         text=text,

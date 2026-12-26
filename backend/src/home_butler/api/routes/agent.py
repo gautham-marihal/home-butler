@@ -2,7 +2,14 @@ from fastapi import APIRouter
 
 from home_butler.agent import confirmations
 from home_butler.agent.conversation import get_conversation, run_turn
-from home_butler.api.deps import AgentLocksDep, AgentModelDep, NowDep, SessionDep, SwiggyDep
+from home_butler.api.deps import (
+    AgentLocksDep,
+    AgentModelDep,
+    NowDep,
+    SessionDep,
+    SwiggyDep,
+    ZeptoDep,
+)
 from home_butler.api.routes.swiggy import checkout_out
 from home_butler.api.schemas import (
     AgentConfirmOut,
@@ -11,7 +18,9 @@ from home_butler.api.schemas import (
     AgentMessageOut,
     AgentProposalOut,
     AgentReplyOut,
+    ZeptoOrderOut,
 )
+from home_butler.core.money import to_rupees
 from home_butler.db.models import AgentItemKind
 
 # Talking to the agent, and the household's Confirm or Decline on orders it proposes
@@ -34,13 +43,14 @@ async def send_message(
     session: SessionDep,
     now: NowDep,
     swiggy: SwiggyDep,
+    zepto: ZeptoDep,
     model: AgentModelDep,
     locks: AgentLocksDep,
 ) -> AgentReplyOut:
     turn = await run_turn(
         session,
         model,
-        swiggy,
+        {"swiggy": swiggy, "zepto": zepto},
         locks,
         household_id=household_id,
         text=body.text,
@@ -87,15 +97,36 @@ def read_conversation(
 
 @router.post("/households/{household_id}/agent/proposals/{proposal_id}/confirm")
 async def confirm_proposal(
-    household_id: int, proposal_id: int, session: SessionDep, now: NowDep, swiggy: SwiggyDep
+    household_id: int,
+    proposal_id: int,
+    session: SessionDep,
+    now: NowDep,
+    swiggy: SwiggyDep,
+    zepto: ZeptoDep,
 ) -> AgentConfirmOut:
-    # The household's own tap: places the proposed order through the guarded checkout
+    # The household's own tap: places the proposed order through the store's guarded checkout
+    gateways = {"swiggy": swiggy, "zepto": zepto}
     proposal, outcome = await confirmations.confirm(
-        session, swiggy, household_id, proposal_id, now=now
+        session, gateways, household_id, proposal_id, now=now
     )
-    return AgentConfirmOut(
-        proposal=AgentProposalOut.model_validate(proposal),
-        checkout=checkout_out(outcome["checkout"], outcome["message"]),
+    out = AgentConfirmOut(proposal=AgentProposalOut.model_validate(proposal))
+    if proposal.store == "zepto":
+        out.zepto_order = zepto_order_out(outcome["checkout"], outcome["message"])
+    else:
+        out.checkout = checkout_out(outcome["checkout"], outcome["message"])
+    return out
+
+
+def zepto_order_out(order, message=None):
+    total = None
+    if order.items_paise is not None:
+        total = to_rupees(order.items_paise)
+    return ZeptoOrderOut(
+        id=order.id,
+        status=order.status,
+        items_total=total,
+        order_ref=order.order_ref,
+        message=message or order.message,
     )
 
 

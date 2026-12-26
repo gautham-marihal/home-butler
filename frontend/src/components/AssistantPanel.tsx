@@ -1,15 +1,14 @@
 import type { FormEvent } from "react";
 
+import { ArrowUpRightIcon, PlayIcon, SendIcon } from "./Icons";
 import Orb, { type OrbState } from "./Orb";
 import ReplyText from "./ReplyText";
 
-// The assistant's side of the page. `centered` is the very first screen (nothing asked,
-// nothing on the list): the big orb, a greeting and a text box. After that it is a panel:
-// what you said, the short answer (its own scroll), suggestions, and the text box, which
-// always stays on screen.
+// The assistant's side of the page once something was asked or listed (the very first
+// screen is FirstScreen): what you said, the short answer (its own scroll), suggestions,
+// and the text box, which always stays on screen.
 
 export default function AssistantPanel({
-  centered,
   orb,
   status,
   you,
@@ -28,7 +27,6 @@ export default function AssistantPanel({
   onSend,
   sendDisabled,
 }: {
-  centered: boolean;
   orb: OrbState;
   status: string; // listening or thinking
   you: string | null; // what was last said or typed
@@ -56,22 +54,18 @@ export default function AssistantPanel({
         id="typed"
         value={typed}
         onChange={(event) => onTyped(event.target.value)}
-        placeholder={centered ? "Or type: we are out of rice" : "Ask Pantrio or tap the mic"}
+        placeholder="Ask Pantrio, or tap the mic"
         maxLength={2000}
         autoComplete="off"
-        className={`min-w-0 flex-1 rounded-full px-4 py-2.5 outline-none focus:ring-2 focus:ring-accent ${
-          centered ? "bg-card shadow-sm ring-1 ring-line" : "bg-page"
-        }`}
+        className="h-11 min-w-0 flex-1 rounded-full bg-page px-4 text-[15px] outline-none placeholder:text-hint focus:ring-2 focus:ring-accent"
       />
       <button
         type="submit"
         disabled={sendDisabled || !typed.trim()}
         aria-label="Send"
-        className="grid size-11 shrink-0 place-items-center rounded-full bg-ink text-card transition disabled:opacity-40"
+        className="grid size-11 shrink-0 place-items-center rounded-full bg-ink text-card transition active:scale-95 disabled:opacity-30"
       >
-        <svg viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M12 19V5M5 12l7-7 7 7" />
-        </svg>
+        <SendIcon />
       </button>
     </form>
   );
@@ -79,8 +73,13 @@ export default function AssistantPanel({
   const extras = (
     <>
       {canReplay && (
-        <button type="button" onClick={onReplay} className="text-sm font-medium text-link">
-          ▶ Hear it again
+        <button
+          type="button"
+          onClick={onReplay}
+          className="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-tint px-3 text-sm font-semibold text-link"
+        >
+          <PlayIcon />
+          Hear it again
         </button>
       )}
       {error && (
@@ -91,37 +90,23 @@ export default function AssistantPanel({
     </>
   );
 
-  if (centered) {
-    return (
-      <div className="flex w-full max-w-xl flex-col items-center gap-7 text-center">
-        <Orb state={orb} className="size-32 lg:size-40" />
-        <div className="space-y-3" aria-live="polite">
-          {status && <p className="text-sm text-hint">{status}</p>}
-          <p className="font-display text-3xl leading-snug lg:text-4xl">{greeting}</p>
-        </div>
-        {extras}
-        {form}
-      </div>
-    );
-  }
-
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-2xl bg-card shadow-sm ring-1 ring-line">
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 lg:p-5" aria-live="polite">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-3xl bg-card shadow-lift ring-1 ring-line">
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 lg:p-6" aria-live="polite">
         {you && (
-          <p className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md bg-page px-3.5 py-2 text-sm leading-relaxed">
+          <p className="ml-auto w-fit max-w-[85%] rounded-[18px] rounded-br-md bg-page px-4 py-2.5 text-sm leading-relaxed">
             <span className="sr-only">You said: </span>
             {you}
           </p>
         )}
         <div className="flex items-start gap-3">
-          <Orb state={orb} className="mt-1 size-7" />
+          <Orb state={orb} className="mt-1.5 size-7" />
           <div className="min-w-0 flex-1 space-y-2">
             {status && <p className="text-sm text-hint italic">{status}</p>}
             {reply ? (
               <ReplyText text={reply} names={names} lit={lit} onPoint={onPoint} />
             ) : (
-              !status && <p className="font-display text-lg leading-relaxed">{greeting}</p>
+              !status && <p className="font-display text-lg leading-relaxed sm:text-xl">{greeting}</p>
             )}
             {extras}
           </div>
@@ -134,15 +119,16 @@ export default function AssistantPanel({
                 type="button"
                 onClick={() => onFollowUp(text)}
                 disabled={sendDisabled}
-                className="min-h-9 rounded-full bg-card px-3 text-sm ring-1 ring-line transition hover:bg-page disabled:opacity-50"
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-full bg-card px-3.5 text-left text-sm font-medium ring-1 ring-line transition hover:bg-page hover:ring-accent disabled:opacity-50"
               >
                 {text}
+                <ArrowUpRightIcon className="size-3.5 shrink-0 text-hint" />
               </button>
             ))}
           </div>
         )}
       </div>
-      <div className="shrink-0 border-t border-line p-3">{form}</div>
+      <div className="shrink-0 border-t border-line p-2.5">{form}</div>
     </div>
   );
 }

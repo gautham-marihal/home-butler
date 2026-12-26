@@ -60,3 +60,20 @@ async def choose_address(session, gateway, household_id, address_id, now):
                 session, household_id, address_id=address["id"], label=address["label"]
             )
     raise NotFoundError("That address is not among the household's Swiggy addresses")
+
+
+# --------------------------------------------------
+# 3. WHERE, FOR THE ORDER PREVIEW
+# --------------------------------------------------
+
+
+async def delivery_contact(session, gateway, household_id, now):
+    # The chosen address in full, read now for the order preview and never stored.
+    # Swiggy's tools give no account name: {"name": None, "address_line"}
+    account = get_account(session, household_id)
+    addresses, _ = await fetch_addresses(session, gateway, household_id, now)
+    line = None
+    for address in addresses:
+        if address["id"] == account.address_id:
+            line = " ".join(address["line"].split()) or None
+    return {"name": None, "address_line": line}

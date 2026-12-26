@@ -2,7 +2,7 @@ import { markItems } from "../lib/listdiff";
 import { replyBlocks } from "../lib/replyblocks";
 
 // The assistant's reply, laid out (paragraphs and lists); the names of items on the board
-// or the list become pills that light up their card
+// or the list get a soft marker stroke and light up their card when pointed at
 
 export default function ReplyText({
   text,
@@ -25,8 +25,8 @@ export default function ReplyText({
           onMouseLeave={() => onPoint(null)}
           onFocus={() => onPoint(piece.item ?? null)}
           onBlur={() => onPoint(null)}
-          className={`rounded-md px-1 py-0.5 transition ${
-            lit === piece.item ? "bg-accent text-on-accent" : "bg-tint text-ink"
+          className={`-mx-0.5 rounded-[3px] px-0.5 transition-colors ${
+            lit === piece.item ? "bg-accent text-on-accent" : "marked text-ink"
           }`}
         >
           {piece.text}
@@ -38,7 +38,7 @@ export default function ReplyText({
   }
 
   return (
-    <div className="space-y-2 font-display text-base leading-relaxed sm:text-lg">
+    <div className="space-y-2.5 font-display text-lg leading-relaxed sm:text-xl">
       {replyBlocks(text).map((block, index) => {
         if (block.kind === "p") {
           return (

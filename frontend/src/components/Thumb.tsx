@@ -3,7 +3,8 @@ import { useState } from "react";
 import { itemIcon } from "../lib/categories";
 
 // A product's photo from Swiggy, or an icon for what it is when there is none (or it
-// does not load). Give it a key of the photo's address so a new photo is tried again.
+// does not load). Swiggy's photos come on white, so they sit on a warm tile and blend
+// into it. Give it a key of the photo's address so a new photo is tried again.
 
 export default function Thumb({
   src,
@@ -19,15 +20,17 @@ export default function Thumb({
   const [broken, setBroken] = useState(false);
   if (src && !broken) {
     return (
-      <img
-        src={src}
-        alt=""
-        loading="lazy"
-        decoding="async"
-        referrerPolicy="no-referrer"
-        onError={() => setBroken(true)}
-        className={`bg-white object-contain p-1.5 ${className}`}
-      />
+      <span className={`block overflow-hidden bg-tile ${className}`}>
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onError={() => setBroken(true)}
+          className="size-full object-contain p-[9%] mix-blend-multiply"
+        />
+      </span>
     );
   }
   return (

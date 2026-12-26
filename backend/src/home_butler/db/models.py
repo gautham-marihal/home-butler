@@ -41,6 +41,7 @@ def _enum(enum, length=12):
 class StockEventKind(StrEnum):
     READING = "reading"  # "this is how much we have now"
     RESTOCK = "restock"  # "we just added this much"
+    COOKED = "cooked"  # used for a dish in the food plan: not everyday use
 
 
 class AgeGroup(StrEnum):
@@ -70,6 +71,7 @@ class EstimateSource(StrEnum):
 
 class PurchaseSource(StrEnum):
     SWIGGY = "swiggy"
+    ZEPTO = "zepto"
     BILL = "bill"  # a shop bill read from a photo
     MANUAL = "manual"
 
@@ -94,6 +96,11 @@ class Household(Base):
     home_meals_per_day: Mapped[int | None]
     staple: Mapped[Staple | None] = mapped_column(_enum(Staple))
     meals_out_per_week: Mapped[int | None]
+    # The store orders go to: "swiggy" or "zepto" (households/service.py STORES)
+    store: Mapped[str] = mapped_column(String(16), default="swiggy", server_default="swiggy")
+    # The phone number shown on order previews: 10 digits, saved once by the household
+    # (the stores do not share the number their account logs in with)
+    phone: Mapped[str | None] = mapped_column(String(10))
 
     members: Mapped[list["Member"]] = relationship(
         back_populates="household", cascade="all, delete-orphan"
@@ -307,6 +314,56 @@ class SwiggyAccount(Base):
     refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
+# --------------------------------------------------
+# ZEPTO (next to Swiggy)
+# --------------------------------------------------
+
+
+# The public client id Zepto gave us at Dynamic Client Registration, per redirect URI
+class ZeptoOAuthClient(Base):
+    __tablename__ = "zepto_oauth_client"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    redirect_uri: Mapped[str] = mapped_column(String(300), unique=True)
+    client_id: Mapped[str] = mapped_column(String(200))
+    registered_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+# A login started in the browser (phone + OTP on Zepto's page) and not finished yet
+class ZeptoLogin(Base):
+    __tablename__ = "zepto_login"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    state: Mapped[str] = mapped_column(String(100), unique=True)
+    code_verifier: Mapped[str] = mapped_column(Text)  # encrypted
+    client_id: Mapped[str] = mapped_column(String(200))
+    redirect_uri: Mapped[str] = mapped_column(String(300))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    telegram_chat_id: Mapped[int | None] = mapped_column(BigInteger)  # told when it finishes
+
+
+# The household's Zepto login and chosen delivery address (only its id and label)
+class ZeptoAccount(Base):
+    __tablename__ = "zepto_account"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), unique=True
+    )
+    client_id: Mapped[str] = mapped_column(String(200))
+    access_token: Mapped[str] = mapped_column(Text)  # encrypted
+    refresh_token: Mapped[str | None] = mapped_column(Text)  # encrypted
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    device_id: Mapped[str] = mapped_column(String(64))  # Zepto's cart key: a random id
+    address_id: Mapped[str | None] = mapped_column(String(100))
+    address_label: Mapped[str | None] = mapped_column(String(50))  # "Home", "Work"
+    connected_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+
 # A Swiggy product the household buys, linked to a pantry item and its pack size.
 # Products from order history have only a name; ones picked from search also have the
 # ids update_cart needs. The preferred product is the one a cart uses for its item.
@@ -323,6 +380,28 @@ class SwiggyProduct(Base):
     name_key: Mapped[str] = mapped_column(String(200))
     spin_id: Mapped[str | None] = mapped_column(String(100))
     sku_id: Mapped[str | None] = mapped_column(String(100))
+    pack_amount: Mapped[float]  # base units of the item in one pack
+    preferred: Mapped[bool] = mapped_column(default=False, server_default=false())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+    item: Mapped[Item] = relationship()
+
+
+# A Zepto product matched to a pantry item, by its variant id (productVariantId). Zepto's
+# storeProductId belongs to one store, so it is read fresh and never kept. The preferred
+# product is the one boards and carts use for the item.
+class ZeptoProduct(Base):
+    __tablename__ = "zepto_product"
+    __table_args__ = (UniqueConstraint("household_id", "name_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    item_id: Mapped[int] = mapped_column(ForeignKey("item.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    name_key: Mapped[str] = mapped_column(String(200))
+    variant_id: Mapped[str] = mapped_column(String(100))
     pack_amount: Mapped[float]  # base units of the item in one pack
     preferred: Mapped[bool] = mapped_column(default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
@@ -364,9 +443,35 @@ class SwiggyCheckout(Base):
     poll_until: Mapped[datetime | None] = mapped_column(UTCDateTime)
     placing_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     message: Mapped[str | None] = mapped_column(String(500))  # Swiggy's own words
+    bill: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)  # Swiggy's bill rows
     purchase_id: Mapped[int | None] = mapped_column(
         ForeignKey("purchase.id", ondelete="SET NULL"), index=True
     )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
+
+
+# One reviewed Zepto cart, and what happened when the household chose to order it
+# (cash on delivery). Statuses as for Swiggy; AWAITING_PAYMENT is not used.
+class ZeptoOrder(Base):
+    __tablename__ = "zepto_order"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    status: Mapped[CheckoutStatus] = mapped_column(_enum(CheckoutStatus, 16))
+    address_id: Mapped[str] = mapped_column(String(100))
+    fingerprint: Mapped[str] = mapped_column(String(64))  # of the live cart, as reviewed
+    lines: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    items_paise: Mapped[int | None]  # the items at Zepto's prices; fees are in the preview
+    preview: Mapped[str | None] = mapped_column(Text)  # Zepto's own preview words
+    bill: Mapped[dict[str, Any] | None] = mapped_column(JSON)  # the preview's numbers
+    drop_zone_slots: Mapped[list[str] | None] = mapped_column(JSON)  # Zepto's, when asked
+    known_orders: Mapped[list[str] | None] = mapped_column(JSON)  # order ids before placing
+    order_ref: Mapped[str | None] = mapped_column(String(100))  # Zepto's order id or code
+    message: Mapped[str | None] = mapped_column(String(500))  # Zepto's own words
+    placing_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now, onupdate=_now)
 
@@ -375,15 +480,16 @@ class PickState(StrEnum):
     TO_BUY = "to_buy"  # not at home: a product to add
     AT_HOME = "at_home"  # the pantry has some
     ON_LIST = "on_list"  # the week's plan already buys it
-    NOT_FOUND = "not_found"  # Swiggy had nothing for it
+    NOT_FOUND = "not_found"  # the store had nothing for it
 
 
-# One Swiggy product shown on the board for something the household asked about
-# ("what do I need for white sauce pasta?"): one row per thing wanted. Tapping Add puts it
-# on the list (added_at); the next cart includes it (checkout_id) and once that order is
-# placed it is bought. Only the newest board is shown; rows never added are dropped with it.
-class SwiggyPick(Base):
-    __tablename__ = "swiggy_pick"
+# One store product shown on the board for something the household asked about
+# ("what do I need for white sauce pasta?"): one row per thing wanted, from the store the
+# household orders from (Swiggy or Zepto). Tapping Add puts it on the list (added_at); the
+# next cart of that store includes it, and once that order is placed it is bought. Only the
+# newest board is shown; rows never added are dropped with it.
+class Pick(Base):
+    __tablename__ = "pick"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     household_id: Mapped[int] = mapped_column(
@@ -396,11 +502,13 @@ class SwiggyPick(Base):
     item_id: Mapped[int | None] = mapped_column(
         ForeignKey("item.id", ondelete="SET NULL"), index=True
     )
-    spin_id: Mapped[str | None] = mapped_column(String(100))
+    store: Mapped[str] = mapped_column(String(16), default="swiggy", server_default="swiggy")
+    spin_id: Mapped[str | None] = mapped_column(String(100))  # Swiggy's ids
     sku_id: Mapped[str | None] = mapped_column(String(100))
-    name: Mapped[str | None] = mapped_column(String(200))  # Swiggy's product name
+    variant_id: Mapped[str | None] = mapped_column(String(100))  # Zepto's productVariantId
+    name: Mapped[str | None] = mapped_column(String(200))  # the store's product name
     brand: Mapped[str | None] = mapped_column(String(120))
-    size: Mapped[str | None] = mapped_column(String(60))  # Swiggy's text, e.g. "500 g"
+    size: Mapped[str | None] = mapped_column(String(60))  # the store's text, e.g. "500 g"
     pack_amount: Mapped[float | None]  # base units of the item in one pack, when known
     price_paise: Mapped[int | None]
     mrp_paise: Mapped[int | None]
@@ -408,13 +516,77 @@ class SwiggyPick(Base):
     in_stock: Mapped[bool] = mapped_column(default=False, server_default=false())
     quantity: Mapped[int] = mapped_column(default=1, server_default="1")  # packs
     shown: Mapped[bool] = mapped_column(default=True, server_default=true())
+    # One of a brand's range ("magnum"), not the one product for a thing: no Add all
+    from_range: Mapped[bool] = mapped_column(default=False, server_default=false())
     added_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
-    checkout_id: Mapped[int | None] = mapped_column(
+    checkout_id: Mapped[int | None] = mapped_column(  # the Swiggy cart it went into
         ForeignKey("swiggy_checkout.id", ondelete="SET NULL"), index=True
+    )
+    zepto_order_id: Mapped[int | None] = mapped_column(  # the Zepto cart it went into
+        ForeignKey("zepto_order.id", ondelete="SET NULL"), index=True
     )
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
 
     checkout: Mapped[SwiggyCheckout | None] = relationship()
+    zepto_order: Mapped[ZeptoOrder | None] = relationship()
+
+
+class DishStatus(StrEnum):
+    SUGGESTED = "suggested"  # on the board of ideas, not chosen
+    PLANNED = "planned"  # in the food plan
+    COOKED = "cooked"  # cooked; its ingredients were taken off the pantry
+
+
+# One photo per dish name, shared by every household, so a name is searched (Unsplash) or
+# drawn (an AI picture) only once. Unsplash photos are shown from Unsplash's own address,
+# as its API rules require; AI pictures are files in DISH_PHOTO_DIR.
+class DishPhoto(Base):
+    __tablename__ = "dish_photo"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name_key: Mapped[str] = mapped_column(String(120), unique=True)
+    source: Mapped[str] = mapped_column(String(16))  # "unsplash", "ai" or "none"
+    url: Mapped[str | None] = mapped_column(String(600))
+    alt: Mapped[str | None] = mapped_column(String(300))
+    photographer: Mapped[str | None] = mapped_column(String(120))
+    photographer_url: Mapped[str | None] = mapped_column(String(300))
+    download_location: Mapped[str | None] = mapped_column(String(300))  # Unsplash's "used"
+    used_reported: Mapped[bool] = mapped_column(default=False, server_default=false())
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+
+
+# A dish Pantrio suggested for a meal ("snacks for Saturday's party") and, once chosen, an
+# entry of the food plan. The recipe (written by the agent's model) is kept for `serves`
+# people; amounts shown are scaled to `people`. Only the newest board of ideas is shown;
+# ideas never chosen are dropped with it.
+class Dish(Base):
+    __tablename__ = "dish"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(
+        ForeignKey("household.id", ondelete="CASCADE"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(120))  # the occasion, e.g. "Party snacks"
+    day: Mapped[date | None]
+    meal: Mapped[str | None] = mapped_column(String(20))  # breakfast, lunch, snacks, dinner
+    people: Mapped[int]  # who it is cooked for
+    name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str | None] = mapped_column(String(40))  # e.g. Starter
+    minutes: Mapped[int | None]  # cooking time
+    time_note: Mapped[str | None] = mapped_column(String(120))  # e.g. "1 hour to marinate"
+    tags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    serves: Mapped[int]  # people the recipe's amounts are for
+    ingredients: Mapped[list[dict[str, Any]]] = mapped_column(JSON)  # see meals/dishes.py
+    steps: Mapped[list[str]] = mapped_column(JSON)
+    status: Mapped[DishStatus] = mapped_column(_enum(DishStatus))
+    shown: Mapped[bool] = mapped_column(default=True, server_default=true())
+    used: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)  # taken off when cooked
+    photo_id: Mapped[int | None] = mapped_column(ForeignKey("dish_photo.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now)
+    planned_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    cooked_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+
+    photo: Mapped[DishPhoto | None] = relationship()
 
 
 # --------------------------------------------------
@@ -470,8 +642,9 @@ class ConfirmationStatus(StrEnum):
     SUPERSEDED = "superseded"  # a newer proposal replaced it
 
 
-# An order the agent proposed that only the household can place.
-# The model never places an order; the household's own tap on Confirm does.
+# An order the agent proposed that only the household can place: a Swiggy checkout or a
+# Zepto order (exactly one of the two). The model never places an order; the household's
+# own tap on Confirm does.
 class AgentConfirmation(Base):
     __tablename__ = "agent_confirmation"
 
@@ -482,8 +655,11 @@ class AgentConfirmation(Base):
     conversation_id: Mapped[int | None] = mapped_column(
         ForeignKey("agent_conversation.id", ondelete="SET NULL"), index=True
     )
-    checkout_id: Mapped[int] = mapped_column(
+    checkout_id: Mapped[int | None] = mapped_column(
         ForeignKey("swiggy_checkout.id", ondelete="CASCADE"), index=True
+    )
+    zepto_order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("zepto_order.id", ondelete="CASCADE"), index=True
     )
     payment_choice: Mapped[str] = mapped_column(String(200))
     summary: Mapped[str] = mapped_column(Text)  # what the household is asked to confirm
@@ -493,6 +669,10 @@ class AgentConfirmation(Base):
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     # Whether the agent has been told how it was decided (at the start of its next turn).
     reported: Mapped[bool] = mapped_column(default=False, server_default=false())
+
+    @property
+    def store(self):
+        return "zepto" if self.zepto_order_id is not None else "swiggy"
 
 
 # --------------------------------------------------

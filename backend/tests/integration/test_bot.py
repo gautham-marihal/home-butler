@@ -4,18 +4,23 @@ from types import SimpleNamespace
 import pytest
 
 from home_butler.agent.model import AgentNotReadyError
-from home_butler.api.deps import get_swiggy
+from home_butler.api.deps import get_swiggy, get_zepto
 from home_butler.bot import chat, members
 from home_butler.core.errors import NotReadyError
-from home_butler.db.models import Member, TelegramInvite
+from home_butler.db.models import Household, Member, TelegramInvite
+from home_butler.households import service as households
 from home_butler.inputs.speech import SPEAK_LIMIT
 from home_butler.pantry import items
-from tests.agent_fakes import FakeModel, say, use
-from tests.api.test_agent_api import order_script
+from home_butler.swiggy.tools import FORBIDDEN_MESSAGE, SwiggyForbiddenError
+from home_butler.zepto.tools import FORBIDDEN_MESSAGE as ZEPTO_FORBIDDEN
+from home_butler.zepto.tools import ZeptoForbiddenError
+from tests.agent_fakes import FakeModel, last_output, say, use
+from tests.api.test_agent_api import order_script, zepto_home, zepto_order_script
 from tests.api.test_swiggy_api import ready_home, swiggy_order
 from tests.conftest import NOW
 from tests.swiggy_fakes import fake_swiggy, stock_pasta
 from tests.unit.test_telegram_app import FakeBot
+from tests.zepto_fakes import WORK_ID, fake_zepto, product_details, saved_address
 
 # The bot's logic (bot/chat.py and bot/members.py) without Telegram itself.
 # Telegram user ids, chat ids, names and the bot's username are test inputs.
@@ -49,6 +54,7 @@ def make_deps(script=(), gateway=None, heard="", seen=None):
         "transcribed": [],
         "photos": [],
         "gateway": gateway,
+        "zepto": None,
         "locks": {},
         "admins": {ADMIN},
         "bot_username": BOT,
@@ -494,6 +500,39 @@ async def test_order_waits_for_the_confirm_button(client, api_swiggy, session):
     assert api_swiggy["im"].names().count("checkout") == 1
 
 
+async def test_order_shows_the_phone_and_needs_one_to_confirm(client, api_swiggy, session):
+    hid = telegram_home(client, api_swiggy, session)
+    session.get(Household, hid).phone = None
+    session.commit()
+    deps, _ = make_deps(order_script(), gateway=api_swiggy["gateway"])
+    _, proposal = await chat.on_text(session, deps, private(ADMIN, "Order the milk"), NOW)
+    assert "Phone: not saved yet. Send /phone and your number" in proposal["text"]
+
+    confirm = proposal["buttons"][0][1]
+    refused = await chat.on_button(session, deps, private(ADMIN), confirm, NOW)
+    assert refused == {"answer": "Save a phone number for the delivery first", "reply": None}
+    assert "checkout" not in api_swiggy["im"].names()
+
+    (saved,) = await command(session, deps, private(ADMIN), "/phone +91 90000 00001")
+    assert saved["text"] == "Saved. Your orders show +91 90000 00001."
+    tapped = await chat.on_button(session, deps, private(ADMIN), confirm, NOW)
+    assert tapped["answer"] == "Sent to Swiggy"
+
+
+async def test_phone_command(session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+    (none,) = await command(session, deps, private(ADMIN), "/phone")
+    assert none["text"].startswith("No phone number saved yet.")
+    (wrong,) = await command(session, deps, private(ADMIN), "/phone 12345")
+    assert wrong["text"] == "Use a 10-digit mobile number starting with 6, 7, 8 or 9."
+    await command(session, deps, private(ADMIN), "/phone 90000 00001")
+    (shown,) = await command(session, deps, private(ADMIN), "/phone")
+    assert shown["text"].startswith("Orders show +91 90000 00001.")
+    (in_a_group,) = await command(session, deps, in_group(ADMIN), "/phone 9000000002")
+    assert in_a_group["text"] == "Send /phone to me in a private chat."
+
+
 async def test_decline_button_orders_nothing(client, api_swiggy, session):
     deps, replies = await order_proposed(client, api_swiggy, session)
     decline = replies[1]["buttons"][1][1]
@@ -591,6 +630,18 @@ async def test_swiggy_connects_from_the_bot(client, api_swiggy, session):
     labels = [label for label, _ in change["reply"]["buttons"]]
     assert labels == ["Home · 1 Test Street", "✓ Work · 2 Test Road"]
     assert change["reply"]["stacked"] is True
+
+
+async def test_swiggy_refusing_the_account_is_said_plainly(client, api_swiggy, session):
+    deps, _ = make_deps(gateway=api_swiggy["gateway"])
+    await start_home(session, deps)
+    _, url = login_button(await command(session, deps, private(ADMIN), "/swiggy"))
+    code, state = api_swiggy["login"].authorize(url)
+    client.get("/auth/swiggy/callback", params={"code": code, "state": state})
+
+    api_swiggy["im"].handlers["get_addresses"] = lambda _: SwiggyForbiddenError(FORBIDDEN_MESSAGE)
+    change = await chat.on_button(session, deps, private(ADMIN), "swiggy:addresses", NOW)
+    assert change["reply"] == chat.reply(f"{FORBIDDEN_MESSAGE}.")  # no "log in again" button
 
 
 async def test_swiggy_login_only_in_a_private_chat(client, api_swiggy, session):
@@ -716,3 +767,213 @@ async def test_picks_are_listed_with_add_all(client, api_swiggy, session, monkey
     await chat.on_text(session, deps, private(ADMIN, "And again?"), NOW)
     stale = await chat.on_button(session, deps, private(ADMIN), data, NOW)
     assert stale == {"answer": "A newer list of products replaced this one", "reply": None}
+
+
+async def test_a_brands_range_is_listed_without_add_all(client, api_swiggy, session, monkeypatch):
+    telegram_home(client, api_swiggy, session)
+    stock_pasta(api_swiggy["im"], monkeypatch)
+    shown = {"title": "Butter", "query": "Butter", "follow_ups": []}
+    script = [use([("show_range", shown)]), say("Here are the choices.")]
+    deps, _ = make_deps(script, gateway=api_swiggy["gateway"])
+    _, board = await chat.on_text(session, deps, private(ADMIN, "Test: butter"), NOW)
+
+    lines = board["text"].splitlines()
+    assert lines[0] == "Butter"
+    assert lines[1].startswith("• Test Butter, ")  # the product once, not "name: name"
+    assert board["buttons"] is None
+
+
+# --------------------------------------------------
+# 6. CONNECTING ZEPTO
+# --------------------------------------------------
+# The login page is Zepto's; the fake login server stands in for the browser.
+
+
+@pytest.fixture
+def api_zepto(client):
+    fakes = fake_zepto()
+    client.app.dependency_overrides[get_zepto] = lambda: fakes["gateway"]
+    return fakes
+
+
+def zepto_deps(api_zepto):
+    deps, _ = make_deps()
+    deps["zepto"] = api_zepto["gateway"]
+    return deps
+
+
+async def test_zepto_connects_from_the_bot(client, api_zepto, session):
+    deps = zepto_deps(api_zepto)
+    await start_home(session, deps)
+    (login,) = await command(session, deps, private(ADMIN), "/zepto")
+    ((label, url),) = login["buttons"]
+    assert label == "Log in to Zepto"
+    assert "computer that runs Pantrio" in login["text"]  # the test redirect is localhost
+
+    # Two saved addresses (test inputs), then the browser logs in
+    api_zepto["zepto"].addresses.append(saved_address(WORK_ID, "work", "2 Test Road"))
+    fake = FakeBot()
+    client.app.state.bot = SimpleNamespace(bot=fake)
+    code, state = api_zepto["login"].authorize(url)
+    page = client.get("/auth/zepto/callback", params={"code": code, "state": state})
+    assert "Go back to Telegram" in page.text
+
+    (done, where) = sent_texts_and_buttons(fake)
+    assert done == ("Zepto is connected.", [])
+    assert where[0] == "Where should Zepto deliver?"
+    assert [row[0][0] for row in where[1]] == ["Home · 1 Test Street", "Work · 2 Test Road"]
+
+    # Tapping an address chooses it
+    tapped = await chat.on_button(session, deps, private(ADMIN), where[1][1][0][1], NOW)
+    assert tapped == {"answer": "Saved", "reply": chat.reply("Done. Zepto orders go to Work.")}
+
+    # /zepto again: connected, with a way to change it (the chosen one is ticked)
+    (status,) = await command(session, deps, private(ADMIN), "/zepto")
+    assert status["text"] == "Zepto is connected. Orders go to Work."
+    change = await chat.on_button(session, deps, private(ADMIN), "zepto:addresses", NOW)
+    labels = [label for label, _ in change["reply"]["buttons"]]
+    assert labels == ["Home · 1 Test Street", "✓ Work · 2 Test Road"]
+
+
+async def test_one_zepto_address_is_chosen_by_itself(client, api_zepto, session):
+    deps = zepto_deps(api_zepto)
+    await start_home(session, deps)
+    ((_, url),) = (await command(session, deps, private(ADMIN), "/zepto"))[0]["buttons"]
+    fake = FakeBot()
+    client.app.state.bot = SimpleNamespace(bot=fake)
+    code, state = api_zepto["login"].authorize(url)
+    client.get("/auth/zepto/callback", params={"code": code, "state": state})
+    assert [text for text, _ in sent_texts_and_buttons(fake)] == [
+        "Zepto is connected.",
+        "Orders go to Home.",
+    ]
+
+
+async def test_zepto_refusing_the_account_is_said_plainly(client, api_zepto, session):
+    deps = zepto_deps(api_zepto)
+    await start_home(session, deps)
+    ((_, url),) = (await command(session, deps, private(ADMIN), "/zepto"))[0]["buttons"]
+    code, state = api_zepto["login"].authorize(url)
+    client.get("/auth/zepto/callback", params={"code": code, "state": state})
+
+    refused = ZeptoForbiddenError(ZEPTO_FORBIDDEN)
+    api_zepto["zepto"].handlers["list_saved_addresses"] = lambda _: refused
+    change = await chat.on_button(session, deps, private(ADMIN), "zepto:addresses", NOW)
+    assert change["reply"] == chat.reply(f"{ZEPTO_FORBIDDEN}.")  # no "log in again" button
+
+
+async def test_zepto_login_only_in_a_private_chat(client, api_zepto, session):
+    deps = zepto_deps(api_zepto)
+    member = await start_home(session, deps)
+    members.link_group(session, GROUP, member, NOW)
+    assert texts(await command(session, deps, in_group(ADMIN), "/zepto")) == [
+        "Send /zepto to me in a private chat."
+    ]
+    group_tap = await chat.on_button(session, deps, in_group(ADMIN), "zepto:login", NOW)
+    stranger_tap = await chat.on_button(session, deps, private(STRANGER), "zepto:login", NOW)
+    for tap in (group_tap, stranger_tap):
+        assert tap == {"answer": "Send /zepto to me in a private chat", "reply": None}
+    assert api_zepto["login"].registrations == []  # Zepto was never asked
+
+
+async def test_help_lists_both_stores(client, session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+    (help_reply,) = await command(session, deps, private(ADMIN), "/help")
+    assert "/swiggy - connect Swiggy Instamart" in help_reply["text"]
+    assert "/zepto - connect Zepto" in help_reply["text"]
+
+
+# --------------------------------------------------
+# 7. WHICH STORE ORDERS GO TO
+# --------------------------------------------------
+
+
+async def test_store_is_chosen_with_buttons(client, session):
+    deps, _ = make_deps()
+    await start_home(session, deps)
+    (question,) = await command(session, deps, private(ADMIN), "/store")
+    assert question["text"] == "Orders go to Swiggy. Choose the store:"
+    assert question["buttons"] == [("✓ Swiggy", "store:swiggy"), ("Zepto", "store:zepto")]
+
+    tapped = await chat.on_button(session, deps, private(ADMIN), "store:zepto", NOW)
+    assert tapped["answer"] == "Orders go to Zepto"
+    assert tapped["reply"]["text"].startswith("Done. Orders go to Zepto.")
+    (again,) = await command(session, deps, private(ADMIN), "/store")
+    assert again["buttons"] == [("Swiggy", "store:swiggy"), ("✓ Zepto", "store:zepto")]
+
+    assert texts(await command(session, deps, in_group(ADMIN), "/store")) == [
+        "Send /store to me in a private chat."
+    ]
+    unknown = await chat.on_button(session, deps, private(ADMIN), "store:amazon", NOW)
+    assert unknown["answer"] == "This button is not used any more"
+
+
+async def test_switching_to_zepto_stops_a_swiggy_order(client, api_swiggy, session):
+    deps, replies = await order_proposed(client, api_swiggy, session)
+    (confirm, _) = replies[1]["buttons"]
+    await chat.on_button(session, deps, private(ADMIN), "store:zepto", NOW)
+
+    refused = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert refused["answer"].startswith("Your household orders from Zepto now")
+    assert refused["reply"] is None  # the buttons stay
+    assert "checkout" not in api_swiggy["im"].names()
+
+    # Back to Swiggy: the same button orders
+    await chat.on_button(session, deps, private(ADMIN), "store:swiggy", NOW)
+    tapped = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert tapped["answer"] == "Sent to Swiggy"
+    assert api_swiggy["im"].names().count("checkout") == 1
+
+
+async def test_assistant_is_told_when_zepto_is_chosen(client, api_swiggy, session):
+    hid = telegram_home(client, api_swiggy, session)
+    households.set_store(session, hid, "zepto")
+    session.commit()
+    deps, model = make_deps(
+        [use([("build_cart", {"cover_days": None, "lines": None})]), say("Zepto is next.")],
+        gateway=api_swiggy["gateway"],
+    )
+    await chat.on_text(session, deps, private(ADMIN, "Order the milk"), NOW)
+    answer = last_output(model.histories[-1])
+    assert answer["kind"] == "other_store"
+    assert "Zepto" in answer["error"]
+    assert "update_cart" not in api_swiggy["im"].names()  # Swiggy's cart was not touched
+
+
+async def test_agent_needing_zepto_adds_its_connect_button(client, api_zepto, session):
+    script = [use([("zepto_usual_products", {})]), say("Zepto is not connected yet.")]
+    deps, _ = make_deps(script)
+    deps["zepto"] = api_zepto["gateway"]
+    await start_home(session, deps)
+    replies = await chat.on_text(session, deps, private(ADMIN, "What do I usually buy?"), NOW)
+    assert replies == [
+        chat.reply("Zepto is not connected yet."),
+        chat.reply("Zepto needs you to log in.", [("Connect Zepto", "zepto:login")]),
+    ]
+
+
+async def test_zepto_order_waits_for_the_confirm_button(client, session):
+    hid, zepto = zepto_home(client, session)
+    zepto.details["pv-penne"] = product_details("pv-penne", "Test Penne", 9900, "500 g")
+    member = session.query(Member).filter_by(household_id=hid).order_by(Member.id).first()
+    member.telegram_user_id = ADMIN
+    session.commit()
+    deps, _ = make_deps(zepto_order_script())
+    deps["zepto"] = client.app.dependency_overrides[get_zepto]()
+
+    replies = await chat.on_text(session, deps, private(ADMIN, "Order penne"), NOW)
+    proposal = replies[1]
+    assert "Pay with: Cash on Delivery" in proposal["text"]
+    assert "Pantrio is AI and can make mistakes" in proposal["text"]
+    (confirm, _) = proposal["buttons"]
+    assert zepto.placed == 0
+
+    tapped = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert tapped["answer"] == "Sent to Zepto"
+    assert "Order placed." in tapped["reply"]["text"]
+    assert "Track it in the Zepto app." in tapped["reply"]["text"]
+    assert "Zepto order: TEST-1" in tapped["reply"]["text"]
+    again = await chat.on_button(session, deps, private(ADMIN), confirm[1], NOW)
+    assert again["answer"] == "This order proposal is already confirmed"
+    assert zepto.placed == 1

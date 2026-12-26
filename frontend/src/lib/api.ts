@@ -1,15 +1,23 @@
 import type {
+  AddMissing,
   Dashboard,
+  DishPhoto,
   LoginCheck,
   LoginStart,
   Me,
+  MealsAnswer,
+  OrderPreview,
   OrderResult,
   PaymentResult,
   ShoppingList,
   SignedIn,
+  StoreAddresses,
+  StoreKey,
   SwiggyAddresses,
   SwiggyStatus,
   Turn,
+  ZeptoImport,
+  ZeptoStatus,
 } from "./types";
 
 // Talks to the backend's /web/... routes. The session token is kept in localStorage
@@ -90,6 +98,8 @@ export function sendVoice(recording: Blob) {
   });
 }
 
+export const getOrderPreview = (id: number) => call<OrderPreview>(`/proposals/${id}/preview`);
+export const savePhone = (phone: string) => put<{ phone: string }>("/phone", { phone });
 export const confirmProposal = (id: number) => post<OrderResult>(`/proposals/${id}/confirm`);
 export const declineProposal = (id: number) =>
   post<{ proposal_status: string }>(`/proposals/${id}/decline`);
@@ -99,6 +109,8 @@ export const checkPayment = (checkoutId: number) =>
 // The board of Swiggy picks: each answers with the whole list again
 export const addPick = (id: number) => post<ShoppingList>(`/picks/${id}/add`);
 export const addAllPicks = () => post<ShoppingList>("/picks/add-all");
+export const setPickPacks = (id: number, packs: number) =>
+  put<ShoppingList>(`/picks/${id}/packs`, { packs });
 export const removePick = (id: number) => call<ShoppingList>(`/picks/${id}`, { method: "DELETE" });
 export const closeBoard = () => post<ShoppingList>("/board/close");
 
@@ -112,8 +124,43 @@ export const getSwiggyAddresses = () => call<SwiggyAddresses>("/swiggy/addresses
 export const chooseSwiggyAddress = (addressId: string) =>
   put<SwiggyStatus>("/swiggy/address", { address_id: addressId });
 
+// The store orders go to (Swiggy or Zepto)
+export const chooseStore = (store: StoreKey) => put<{ store: StoreKey }>("/store", { store });
+
 // --------------------------------------------------
-// 4. DASHBOARD
+// 3b. CONNECTING ZEPTO
+// --------------------------------------------------
+
+export const getZepto = () => call<ZeptoStatus>("/zepto");
+export const startZeptoLogin = () => post<{ login_url: string }>("/zepto/login");
+export const getZeptoAddresses = () => call<StoreAddresses>("/zepto/addresses");
+export const chooseZeptoAddress = (addressId: string) =>
+  put<ZeptoStatus>("/zepto/address", { address_id: addressId });
+// Read-only on Zepto: delivered orders into spending (and stock, for matched products)
+export const importZeptoOrders = () => post<ZeptoImport>("/zepto/import-orders");
+
+// --------------------------------------------------
+// 4. MEALS: DISH IDEAS AND THE FOOD PLAN
+// --------------------------------------------------
+// Each change answers with the list (the ideas are in it) and the food plan
+
+export const getMeals = () => call<MealsAnswer>("/meals");
+export const planDish = (id: number) => post<MealsAnswer>(`/dishes/${id}/plan`);
+export const unplanDish = (id: number) => call<MealsAnswer>(`/dishes/${id}/plan`, { method: "DELETE" });
+export const setDishPeople = (id: number, people: number) =>
+  put<MealsAnswer>(`/dishes/${id}/people`, { people });
+// What the dishes need and is not at home onto the list (it plans them too); nothing is ordered
+export const addDishIngredients = (ids: number[]) =>
+  post<AddMissing>("/dishes/add-missing", { dish_ids: ids });
+export const markCooked = (id: number, used: { name: string; amount: number; unit: string }[] = []) =>
+  post<MealsAnswer>(`/dishes/${id}/cooked`, { used });
+export const undoCooked = (id: number) => post<MealsAnswer>(`/dishes/${id}/uncook`);
+export const closeDishIdeas = () => post<MealsAnswer>("/dishes/close");
+// Asked by each card on its own, so replies never wait for photos
+export const getDishPhoto = (id: number) => call<{ photo: DishPhoto | null }>(`/dishes/${id}/photo`);
+
+// --------------------------------------------------
+// 5. DASHBOARD
 // --------------------------------------------------
 
 export const getDashboard = () => call<Dashboard>("/dashboard");

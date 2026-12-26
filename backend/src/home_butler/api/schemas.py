@@ -54,6 +54,11 @@ class HouseholdUpdate(BaseModel):
     home_meals_per_day: int | None = Field(default=None, ge=0, le=6)
     staple: Staple | None = None
     meals_out_per_week: int | None = Field(default=None, ge=0, le=42)
+    phone: str | None = Field(
+        default=None,
+        max_length=20,
+        description="Mobile number shown on order previews (10 digits, +91 optional)",
+    )
 
 
 class HouseholdOut(BaseModel):
@@ -66,6 +71,7 @@ class HouseholdOut(BaseModel):
     home_meals_per_day: int | None
     staple: Staple | None
     meals_out_per_week: int | None
+    phone: str | None
 
 
 class MemberIn(BaseModel):
@@ -292,6 +298,33 @@ class WeekSpendOut(BaseModel):
 # --------------------------------------------------
 
 
+class ZeptoStatusOut(BaseModel):
+    connected: bool
+    address_id: str | None = None
+    address_label: str | None = None
+    login_expires_at: datetime | None = None
+    orders_imported: int = 0  # delivered Zepto orders in spending
+
+
+class ZeptoLoginOut(BaseModel):
+    login_url: str = Field(description="Open in a browser: phone + OTP on Zepto's own page")
+
+
+class ZeptoAddressOut(BaseModel):
+    id: str
+    label: str | None
+    line: str = Field(description="Shown so the household can choose; not stored")
+
+
+class ZeptoAddressesOut(BaseModel):
+    addresses: list[ZeptoAddressOut]
+    chosen_id: str | None
+
+
+class ZeptoAddressIn(BaseModel):
+    address_id: str = Field(min_length=1, max_length=100)
+
+
 class SwiggyStatusOut(BaseModel):
     connected: bool
     address_id: str | None = None
@@ -493,7 +526,9 @@ class AgentProposalOut(Orm):
     """An order the agent proposed: show `summary` with Confirm and Decline buttons."""
 
     id: int
-    checkout_id: int
+    store: str
+    checkout_id: int | None
+    zepto_order_id: int | None
     summary: str
     status: ConfirmationStatus
     outcome: str | None
@@ -520,6 +555,15 @@ class AgentConversationOut(BaseModel):
     proposals: list[AgentProposalOut] = Field(description="Waiting for Confirm or Decline")
 
 
+class ZeptoOrderOut(BaseModel):
+    id: int
+    status: CheckoutStatus
+    items_total: Decimal | None = Field(description="the items at Zepto's prices, before fees")
+    order_ref: str | None
+    message: str | None = Field(description="Zepto's words, to show as given")
+
+
 class AgentConfirmOut(BaseModel):
     proposal: AgentProposalOut
-    checkout: SwiggyCheckoutOut
+    checkout: SwiggyCheckoutOut | None = None
+    zepto_order: ZeptoOrderOut | None = None

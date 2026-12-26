@@ -48,22 +48,25 @@ def users_on(item, headcount_on):
 
 def estimate_stock(events, rate, users, today):
     # Start from the latest reading (or the latest purchase if there are no readings,
-    # since people re-buy when running low), add purchases after it, and take off
-    # what was used since then. None if we have never heard about the item.
+    # since people re-buy when running low), add purchases after it, take off dishes
+    # cooked from it and what was used since then. None if we have never heard how much
+    # there is (a cooked dish alone does not say).
     ordered = sorted(events, key=lambda e: (e.day, e.id))
-    if not ordered:
-        return None
-
     readings = [e for e in ordered if e.kind is StockEventKind.READING]
+    restocks = [e for e in ordered if e.kind is StockEventKind.RESTOCK]
     if readings:
         anchor = readings[-1]
+    elif restocks:
+        anchor = restocks[-1]
     else:
-        anchor = ordered[-1]
+        return None
 
     stock = anchor.amount
     for e in ordered[ordered.index(anchor) + 1 :]:
         if e.kind is StockEventKind.RESTOCK:
             stock += e.amount
+        elif e.kind is StockEventKind.COOKED:
+            stock -= e.amount
 
     if rate is not None and today > anchor.day:
         stock -= rate * person_days(anchor.day, today, users)
@@ -79,11 +82,14 @@ def estimate_stock(events, rate, users, today):
 def item_rate(item, users):
     readings = []
     restocks = []
+    cooked = []  # dishes from the food plan: not everyday use, so not learned from
     for e in item.stock_events:
         if e.kind is StockEventKind.READING:
             readings.append({"day": e.day, "amount": e.amount})
         elif e.kind is StockEventKind.RESTOCK:
             restocks.append({"day": e.day, "amount": e.amount})
+        elif e.kind is StockEventKind.COOKED:
+            cooked.append({"day": e.day, "amount": e.amount})
 
     household_rate = None
     confirmed_estimate = None
@@ -93,8 +99,8 @@ def item_rate(item, users):
         confirmed_estimate = item.estimated_rate
 
     return choose_rate(
-        learn_from_readings(readings, restocks, users),
-        learn_from_orders(restocks, users),
+        learn_from_readings(readings, restocks, users, cooked),
+        learn_from_orders(restocks, users, cooked),
         household_rate,
         confirmed_estimate,
         MIN_HISTORY_DAYS,

@@ -6,10 +6,11 @@ from sqlalchemy import select, update
 
 from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
 from home_butler.db.models import CheckoutStatus, SwiggyCheckout
+from home_butler.households.service import require_store
 from home_butler.pantry.plan import build_plan
+from home_butler.shopping.picks import group_name, waiting_picks
 from home_butler.swiggy.accounts import get_account, instamart, require_address
 from home_butler.swiggy.catalog import money, preferred_products
-from home_butler.swiggy.picks import group_name, waiting_picks
 from home_butler.swiggy.tools import SwiggyToolError
 
 # Building the Swiggy cart from the plan and showing it for review.
@@ -173,6 +174,7 @@ def review_lines(cart, by_spin):
 async def build_cart(session, gateway, household_id, now, today, lines=None, cover_days=None):
     # Fill the Swiggy cart (from the plan unless lines are given) and return the review.
     # Each given line is a dict with "spin_id", "sku_id" and "quantity".
+    require_store(session, household_id, "swiggy")
     account = get_account(session, household_id)
     address_id = require_address(account)
     refuse_if_unsettled(session, household_id)
@@ -182,7 +184,7 @@ async def build_cart(session, gateway, household_id, now, today, lines=None, cov
     items = []
     added = []  # Swiggy picks the household added to the list
     if lines is None:
-        added = waiting_picks(session, household_id)
+        added = waiting_picks(session, household_id, "swiggy")
         try:
             planned, not_linked = plan_lines(session, household_id, today, cover_days)
         except NotReadyError:
@@ -245,6 +247,9 @@ async def build_cart(session, gateway, household_id, now, today, lines=None, cov
         .values(status=CheckoutStatus.SUPERSEDED)
     )
     reviewed = review_lines(cart, by_spin)
+    bill_rows = []
+    for row in bill.get("lineItems") or []:
+        bill_rows.append({"label": str(row.get("label")), "value": str(row.get("value"))})
     checkout = SwiggyCheckout(
         household_id=household_id,
         status=CheckoutStatus.REVIEWED,
@@ -252,18 +257,16 @@ async def build_cart(session, gateway, household_id, now, today, lines=None, cov
         fingerprint=fingerprint(cart, address_id),
         total_paise=total,
         lines=reviewed,
+        bill=bill_rows,
         created_at=now,
         updated_at=now,
     )
     session.add(checkout)
     session.flush()
     for pick in added:
-        pick.checkout_id = checkout.id  # bought once this cart's order is placed
+        # The object, not only its id: the pick's order is read in this same session
+        pick.checkout = checkout  # bought once this cart's order is placed
     session.flush()
-
-    bill_rows = []
-    for row in bill.get("lineItems") or []:
-        bill_rows.append({"label": str(row.get("label")), "value": str(row.get("value"))})
 
     update_answer = answer["data"] if isinstance(answer["data"], dict) else None
 

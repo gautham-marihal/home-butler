@@ -5,6 +5,7 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 ## [Unreleased]
 
 ### Added
+- Shop: a brand or kind on its own ("magnum", "cornetto") shows the store's range on the board, up to 12 cards with the closest names first (agent tool `show_range`); a particular product still shows one card. A range has no Add all (web and Telegram) and says "N choices"; migration `0014` (`pick.from_range`).
 - Backend core: FastAPI app, SQLite with Alembic migrations (foreign keys enforced, WAL mode), settings from environment.
 - Household setup API: households, members (age group, diet), items with units, pack sizes and aliases, stock readings and restocks, guests and people away. Everything can be listed, changed and deleted.
 - Household settings: time zone (default Asia/Kolkata), how often it orders, buffer days, weekly budget, and profile answers (home meals per day, rice/roti, meals out per week).
@@ -65,12 +66,80 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
   - added products go into the next Swiggy cart (quantities merged with the plan's) and show on the list under "For <dish>" with a **Remove** button;
   - the bot lists the same products with an **Add all** button.
 - Migration `0007`: `swiggy_pick`, the products shown and added.
+- Zepto next to Swiggy (official MCP server at `mcp.zepto.co.in/mcp`), first part: the connection.
+  - Login with OAuth 2.1 + PKCE. Discovery gives the login server and the scopes, the token is for Zepto's MCP server (`resource`), and logging out revokes it. Tokens are stored encrypted and refreshed before the 7-day login runs out.
+  - Delivery address chosen from the addresses saved in the Zepto app (one is chosen by itself). Every Zepto session selects it first, because Zepto picks the store from it.
+  - Tool answers in words only (`get_past_order_items`, `get_user_details`) are kept as words, not treated as an outage.
+  - Routes `/api/households/{id}/zepto/...` and `/web/zepto/...`, the login callback at the path of `ZEPTO_OAUTH_REDIRECT_URI`, and `/zepto` in the bot.
+  - Settings `ZEPTO_MCP_URL` and `ZEPTO_OAUTH_REDIRECT_URI`.
+  - A **Connect Zepto** button and panel in the web app. The panel says that Pantrio is AI and can make mistakes.
+- Migration `0008`: `zepto_oauth_client`, `zepto_login` and `zepto_account`.
+- The store orders go to, Swiggy or Zepto, chosen per household:
+  - in the web app's store menu (one button at the top, which opens a menu to switch, connect or manage each store) and with `/store` in the bot;
+  - `PUT /web/store`, and `/web/me` says which store is chosen;
+  - while Zepto is chosen, nothing goes to Swiggy: Swiggy's product search, product cards, adding them to the list, cart, payment options, order proposals and Confirm are refused with a plain reason, and the assistant offers to switch back. Ordering through Zepto comes next;
+  - a Confirm on a Swiggy proposal made before switching is refused and its buttons stay, so it can be used after switching back.
+- Migration `0009`: `household.store` (default `swiggy`, so existing households keep ordering from Swiggy).
+- Zepto products, the second part of Zepto next to Swiggy:
+  - the product board ("what do I need for pasta?") searches the store orders go to. On Zepto that is one `search_multiple_products` call for every thing. Prices are read as paise (Zepto sends ₹88 as 8800), sponsored results are passed over, and photos come only from `cdn.zeptonow.com`, resized for a card (about 17 KB instead of 170 KB);
+  - Zepto's rules in code: the assistant must look at the household's past Zepto products (`zepto_usual_products`, once per conversation) before any Zepto search, and use their exact names as search words;
+  - new assistant tools `zepto_status`, `zepto_usual_products`, `search_zepto` and `link_zepto_product`. A product linked to an item comes first on its board;
+  - picks stay with their store: they go into that store's cart only, and switching stores keeps them waiting until you switch back;
+  - a Zepto login renewed in the middle of a task chooses the store again (Zepto keeps it per session);
+  - replies that find Zepto logged out or without an address show the **Connect Zepto** or **Choose address** button, in the web app and the bot;
+  - Zepto answers at most 5 things per `search_multiple_products` call and drops the rest without saying so (its description names no limit). Boards search 5 at a time, and a thing left out of an answer is searched on its own, so it is never marked "Not on Zepto" by mistake;
+  - the assistant is told the chosen store every turn, and a note goes into the conversation when the store changes. Without it, an old chat full of "Swiggy login expired" answers made the model repeat them on Zepto without calling any tool.
+- Migration `0010`: `swiggy_pick` becomes `pick`, with `store` and Zepto's `variant_id`. Every row is copied and marked Swiggy. New table `zepto_product` holds Zepto products linked to items.
+- Zepto cart and cash-on-delivery orders, the third part of Zepto next to Swiggy:
+  - the cart is built from the plan (linked Zepto products) and the Zepto picks the household added, or from exact lines. Each product is checked with `get_product_details` (store id, price, stock, quantity limit), then the whole cart goes in one `update_cart` (replacing what was there) and `view_cart` gives the review;
+  - payment: cash on delivery only for now, and only when `get_payment_methods` offers it;
+  - the proposal carries Zepto's own preview (`create_order` with `confirmOrder: false`), cash on delivery, the address and "Pantrio is AI and can make mistakes". The household's Confirm (web app, API or Telegram button) places it; the assistant cannot;
+  - placing checks again that the live cart is the reviewed one and that cash on delivery is still offered, takes a fresh preview, then sends `create_order` with `confirmOrder: true` exactly once, never retried. A double tap orders once. Zepto's refusal fails cleanly ("Nothing was ordered"); an answer that is lost or unreadable becomes "unknown" and is looked for in Zepto's order history (exactly one new order means it went through); otherwise the household checks the Zepto app and says, and no new cart is built until then;
+  - when Zepto asks where to drop the order, the household chooses one of Zepto's slots; a made-up slot is refused;
+  - new assistant tools `build_zepto_cart`, `zepto_payment_options`, `propose_zepto_order`, `choose_zepto_drop_zone`, `zepto_order_status` and `settle_zepto_order`; tracking stays in the Zepto app;
+  - the web list shows "Your Zepto cart" with "+ fees" next to the items total; the review sheet shows Zepto's preview and the AI note; order results name the store. API: proposals carry `store`, `checkout_id` or `zepto_order_id`, and Confirm returns `checkout` (Swiggy) or `zepto_order` (Zepto).
+- Zepto's real cart, payment and preview answers checked (2026-12-26, nothing ordered): cash on delivery listed under Zepto's "Unavailable methods" no longer counts as offered; Zepto's exact name "Cash on Delivery" is used; the preview in the summary is built from Zepto's numbers (to pay, items, discount, fees) and never shows the address in Zepto's text; a preview marked not deliverable is refused.
+- A **Cart** tab in the web app: the next order's plan items and added products with a total, **Order this list**, and a locked cart with **Review order** while an order waits for the OK.
+- More than one pack of the same product: after **Add**, the product card (and the Cart page) shows **− packs +**; `PUT /web/picks/{id}/packs` (1 to 20 packs) and the assistant tool `set_packs`. A pick in a cart waiting for the OK, or already ordered, cannot change.
+- Zepto spending from order history (read-only: `list_order_history`, `get_order_detail`):
+  - delivered orders become purchases (store "Zepto", the date in the household's time zone, the amount paid less refunds, a line per delivered product with its price and packs); cancelled orders and packs not delivered are left out; an order is never recorded twice;
+  - up to 20 new orders a run, oldest first, so what a run leaves is found by the next one; paging stops at a page already recorded whole;
+  - lines for products linked to an item restock it; linking a Zepto product later (`link_zepto_product`) restocks its past lines too and says how many (`past_orders_restocked`);
+  - `POST /api/households/{id}/zepto/import-orders` and `POST /web/zepto/import-orders`; Zepto's status gives `orders_imported`; assistant tools `import_zepto_orders` and `zepto_products_to_link`;
+  - the Zepto panel shows how many orders are in Spending, **Bring in past orders**, what it did, and **Match them with Pantrio** for products not matched yet.
+- An order preview page before Confirm (web app), replacing the small review pop-up; the click path is the same:
+  - every product with its size, packs, price of one pack and line total; the store's bill (items, discount, delivery and other fees under the store's own names, total to pay) and how it is paid;
+  - who and where: the name on the Zepto account and the full saved address, read from the store when the page opens and never stored (Swiggy's tools give no name), and the household's phone number;
+  - the phone number is saved once for the household (the stores do not share theirs: checked read-only on Zepto 2026-12-26) in the preview, with `/phone` in the bot, or `phone` on `PATCH /api/households/{id}`; Confirm (web, bot and API) is refused until one is saved, and the proposal stays open;
+  - on phones the total, **Confirm order** and **Decline** stay in a bar along the bottom; if the preview can't be read, the proposal's own lines show with the reason;
+  - `GET /web/proposals/{id}/preview`, `PUT /web/phone`; migration `0013`: `household.phone`, and `bill` on `swiggy_checkout` and `zepto_order` (the bill the store showed, kept with the reviewed cart).
+- Party ideas and a food plan (a new **Meals** tab):
+  - say who is coming and what to make ("5 extra people on Saturday, we need snacks") and the assistant suggests up to 6 dishes, each with a recipe for that many people, the time it takes, tags, and which ingredients are already at home;
+  - the Shop page shows the ideas as cards (filters: quick, veg, uses what's at home) and the recipe in a sheet with a people stepper, the scaled ingredients and the method; the bot sends a short list of the ideas;
+  - **Add missing ingredients** searches the store orders go to (on Zepto with the household's past product names), adds the packs still needed after what is at home, and says what it could not add;
+  - the food plan lists planned dishes by day; **Cooked** takes the ingredients used off the pantry (the amounts can be changed first) and keeps the last 10 with **Undo**; cooked amounts do not change the learned usage rates;
+  - photos: an Unsplash photo (credited to the photographer and Unsplash) when `UNSPLASH_ACCESS_KEY` is set, else an AI picture from `IMAGE_MODEL` (marked as AI), else a first-letter tile; one photo is kept per dish name;
+  - assistant tools `suggest_dishes`, `plan_dishes`, `set_dish_people`, `add_dish_ingredients`, `food_plan`, `mark_dish_cooked`; routes `GET /web/meals` and `/web/dishes/...`;
+  - migration `0012`: tables `dish` and `dish_photo`, and the stock event kind `COOKED`.
+- Migration `0011`: new table `zepto_order` (one reviewed Zepto cart and what happened to it); `agent_confirmation.checkout_id` may be empty and gets `zepto_order_id`; `pick` gets `zepto_order_id`.
 
 ### Fixed
+- Agent: an answer about store products seen earlier, given without checking anything in that turn, is dropped and the model is asked once to check first (it also catches the household naming such a product, e.g. "magnum" again).
+- Zepto: the first search in a conversation looks at the household's past Zepto products itself instead of refusing, so a board always appears.
+- Agent: only the household's last 10 messages (with what followed) are sent to the model; the database keeps the whole conversation.
+- Board: a product moves ahead of the store's order only when its name has every search word (Zepto lists another flavour first even for an exact name); with two words or more the single pack wins over a combo. Cards no longer repeat the product name as their label.
+- Shop: a product or brand typed on its own ("magnum") now always searches the store and shows its card, also when it was shown before; the card is the product whose name fits the search words best (Zepto may list another flavour first), and a brand the household names is no longer swapped for a past product of another kind.
+- When Swiggy refuses a valid login (HTTP 403 or JSON-RPC −32003), Pantrio no longer says "the Swiggy login has expired; log in again":
+  - it says Swiggy is refusing requests for the account, and that logging in again will not help;
+  - it does not renew the login or retry;
+  - the assistant is told not to ask for a new login, and the bot shows no Connect button;
+  - a checkout refused this way is marked failed, with "Nothing was ordered".
 - Web list: a reviewed Swiggy cart shows only while its order waits for an OK (an old, never-ordered cart hid the current plan); `/web/list` includes the household's pending orders.
 - Web app: automatic sign-in again inside Telegram after a session expires; no regex lookbehind (crashed Safari before 16.4); the microphone and spoken reply stop when leaving the Shop tab; a waiting UPI payment stays reachable; Confirm errors show in the review; unique card keys; payment links only over https.
 
 ### Security
+- AI dish pictures are served at `/dish-photos/{file}` without sign-in so `<img>` can load them: names are 32 random hex characters, only PNG, JPEG or WebP (checked from the file's bytes) up to 8 MB. The content policy allows photos from `images.unsplash.com`; the Unsplash key stays on the server.
+- uvicorn's access log is off (`home-butler` and the Docker command), because it printed store login callbacks with their one-time code; Zepto's refusal words are cut to one line of 300 characters.
 - Security headers on every answer: a Content Security Policy (own scripts plus Telegram's, photos only from Swiggy, framed only by Telegram), `nosniff`, `no-referrer`, a microphone-only permissions policy, and `no-store` on `/web` and `/auth`.
 - `/web/login/start` allows 10 starts per visitor in 5 minutes (429 after that).
 - Product photos only from Swiggy's own servers over https.
@@ -78,6 +147,30 @@ All notable changes are listed here. Format: [Keep a Changelog](https://keepacha
 - A Swiggy pick can't be taken off the list while its cart waits for Confirm or its order is being placed or paid (it would still have been ordered).
 
 ### Changed
+- On phones, the web app's four tabs (Shop, Cart, Meals, Spending) sit on their own full-width row under the header.
+- New look for the web app ("Calm kitchen"): warm paper light and green-black dark themes, Fraunces for titles and the assistant's words, Inter for everything else, and basil green as the only accent (Telegram's theme still wins inside Telegram). Pages, tabs, buttons and what they do are unchanged. Details:
+  - product cards: photos on a warm tile, a "−N%" chip when Swiggy's price is under the MRP, plus icons on Add and Add all, and "Sold out" instead of "Out of stock";
+  - the board shows how many of the things to buy are on the list so far, and what they cost;
+  - item names in answers are marked with a soft highlighter stroke, and follow-up chips have an arrow;
+  - the mic has a soft halo that pulses while listening;
+  - Spending gets a page title, a budget bar ("₹X left" or "₹X over"), a Chart/Table toggle, a darker bar for this week, and a meter for each item at home;
+  - real icons replace the ⚠, ✓ and ▶ characters.
+- A light / dark switch (moon or sun) in the header and on the login page:
+  - it follows the device until someone picks a mode, and the pick is remembered in this browser;
+  - inside Telegram it is hidden, because Telegram's own colours are used there.
+- The Swiggy panel is now a shared store panel (`StoreSheet`), used by Swiggy and Zepto. The Swiggy steps and wording are unchanged.
+- The header's Swiggy button became the store menu: one button for the store orders go to, with a dot (green: connected with an address, red: something to do), and "Delivering to …" from 1024 px. On a phone the menu spans the screen under the header. Below 360 px the dark-mode and Log out buttons are 28 px, so everything fits at 320 px.
+- A network error from either store's login server answers `store_down` (502) with no store named, because it could come from either one. The assistant gets the same `store_down` for such errors.
+- The product board and its cards name the store they come from ("Not on Zepto"). The pack-size reader moved to `pantry/packs.py`, and the board code to `shopping/picks.py`, because both stores use them.
+- Narrow phones (320 px): the first screen no longer runs past the edge. In the header, Log out becomes a door icon below 640 px and the small logo hides below 380 px.
+- New first screen on Shop (the "kitchen table"):
+  - on the left: today's date, a greeting for the time of day and the big question, with the text box;
+  - on the right: the orb on a plate seen from above, with what is running low at home (two at most, each with **Add**) and this week's spending against the budget around its rim;
+  - Add sends "We're running low on <item>. Add it to this week's list." to the assistant, like typing it;
+  - the page loads the pantry for it, and shows less if that fails;
+  - on a phone it stacks;
+  - the bottom bar shows "Spent this week" over the amount, so it is never cut off.
+- New frontend dependencies: `@fontsource-variable/fraunces` and `@fontsource-variable/inter` (OFL-1.1). The fonts are served from our own site, so the Content Security Policy is unchanged.
 - Shop page: the assistant's answer sits in a panel on the right with the question, the answer, follow-up chips and the typing box; long answers show as paragraphs and lists. The first screen (orb and greeting) shows only before anything was said.
 - On phones, the web app's header shows only the orb, and the Swiggy button is a short "Swiggy" with a dot, so nothing is cut off.
 - The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) now answers only requests from this machine or its local network; anything through a proxy or tunnel gets 404.

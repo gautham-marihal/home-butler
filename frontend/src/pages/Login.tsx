@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 
 import Orb from "../components/Orb";
+import ThemeSwitch from "../components/ThemeSwitch";
 import { checkLogin, startLogin } from "../lib/api";
+import { telegramApp } from "../lib/telegram";
 import type { LoginStart } from "../lib/types";
 
 // Signing in from a normal browser: open the bot with a one-time code, tap
@@ -50,11 +52,12 @@ export default function Login({
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md flex-col items-center justify-center gap-8 px-6 text-center">
+      {!telegramApp() && <ThemeSwitch className="fixed top-4 right-4" />}
       <div className="flex flex-col items-center gap-6">
-        <Orb state={step === "waiting" ? "thinking" : "idle"} className="size-28" />
+        <Orb state={step === "waiting" ? "thinking" : "idle"} className="orb-glow size-28" />
         <div>
-          <h1 className="font-display text-4xl">Pantrio</h1>
-          <p className="mt-2 text-hint">Say what you need. Get one finished list.</p>
+          <h1 className="title text-5xl font-semibold">Pantrio</h1>
+          <p className="mt-3 text-lg text-hint">Say what you need. Get one finished list.</p>
         </div>
       </div>
 
@@ -65,7 +68,7 @@ export default function Login({
       )}
 
       {step === "waiting" && login ? (
-        <div className="w-full space-y-3 rounded-2xl bg-card p-5 shadow-sm" aria-live="polite">
+        <div className="w-full space-y-3 rounded-3xl bg-card p-6 shadow-lift ring-1 ring-line" aria-live="polite">
           <p className="font-medium">Waiting for Telegram…</p>
           <p className="text-sm text-hint">
             In the chat with the bot, tap <b>Log in on the web</b>. Telegram did not open?
@@ -82,7 +85,7 @@ export default function Login({
           <button
             type="button"
             onClick={start}
-            className="w-full rounded-full bg-accent px-4 py-3.5 font-semibold text-on-accent shadow-sm"
+            className="w-full rounded-full bg-accent px-4 py-3.5 font-semibold text-on-accent shadow-lift-high transition hover:brightness-110 active:scale-[0.98]"
           >
             Log in with Telegram
           </button>

@@ -6,9 +6,16 @@ import pytest
 from home_butler.api.deps import get_now, get_swiggy
 from home_butler.core.errors import ConflictError
 from home_butler.db.models import CheckoutStatus
+from home_butler.households import service as households
 from home_butler.swiggy import checkout as checkout_service
-from home_butler.swiggy.tools import SwiggyAuthError, SwiggyToolError, SwiggyUnavailableError
-from tests.conftest import NOW, TODAY
+from home_butler.swiggy.tools import (
+    FORBIDDEN_MESSAGE,
+    SwiggyAuthError,
+    SwiggyForbiddenError,
+    SwiggyToolError,
+    SwiggyUnavailableError,
+)
+from tests.conftest import NOW, TEST_PHONE, TODAY
 from tests.swiggy_fakes import ADDRESS_ID, PAYMENT_OPTIONS, fake_swiggy
 
 # The Swiggy flow through the API, with Swiggy replaced by the fakes in tests/swiggy_fakes.py.
@@ -63,6 +70,8 @@ def ready_home(client, swiggy):
     hid = make_home(client)
     connect(client, swiggy, hid)
     client.get(f"/api/households/{hid}/swiggy/addresses")  # one address: chosen for us
+    # A test phone number: Confirm needs one saved
+    client.patch(f"/api/households/{hid}", json={"phone": TEST_PHONE})
     milk = milk_in_plan(client, hid)
     linked = client.put(
         f"/api/items/{milk}/swiggy-products",
@@ -437,6 +446,17 @@ def test_login_expiry_at_checkout_places_nothing(client, swiggy):
     failed = place(client, hid, cart["checkout_id"], "cash:Cash").json()
     assert failed["status"] == "failed"
     assert "log in" in failed["message"]
+    assert swiggy["im"].names().count("checkout") == 1
+
+
+def test_swiggy_refusing_at_checkout_places_nothing(client, swiggy):
+    hid, _ = ready_home(client, swiggy)
+    cart = review(client, hid)
+    swiggy["im"].handlers["checkout"] = lambda _: SwiggyForbiddenError(FORBIDDEN_MESSAGE)
+    failed = place(client, hid, cart["checkout_id"], "cash:Cash").json()
+    assert failed["status"] == "failed"
+    assert failed["message"].endswith("Nothing was ordered")
+    assert "log in and try again" not in failed["message"]
     assert swiggy["im"].names().count("checkout") == 1
 
 
@@ -822,6 +842,16 @@ def test_login_expiry_asks_to_log_in_again(client, swiggy):
     assert response.json()["error"] == "swiggy_login_needed"
 
 
+def test_swiggy_refusing_the_account_does_not_ask_for_a_login(client, swiggy):
+    hid = make_home(client)
+    connect(client, swiggy, hid)
+    swiggy["im"].handlers["get_addresses"] = lambda _: SwiggyForbiddenError(FORBIDDEN_MESSAGE)
+    response = client.get(f"/api/households/{hid}/swiggy/addresses")
+    assert response.status_code == 409
+    assert response.json() == {"detail": FORBIDDEN_MESSAGE, "error": "swiggy_forbidden"}
+    assert swiggy["login"].issued == 1  # the login was kept, not renewed
+
+
 def test_renewed_login_survives_a_failed_request(client, swiggy):
     hid = make_home(client)
     connect(client, swiggy, hid)
@@ -843,3 +873,23 @@ def test_refusal_and_outage_codes(client, swiggy):
     swiggy["im"].handlers["get_addresses"] = lambda _: SwiggyToolError("Not serviceable")
     refused = client.get(f"/api/households/{hid}/swiggy/addresses")
     assert (refused.status_code, refused.json()["error"]) == (409, "swiggy_refused")
+
+
+# --------------------------------------------------
+# WHICH STORE ORDERS GO TO
+# --------------------------------------------------
+
+
+def test_swiggy_carts_and_orders_only_while_ordering_from_swiggy(client, swiggy, session_factory):
+    hid, _ = ready_home(client, swiggy)
+    cart = review(client, hid)
+    with session_factory() as session:
+        households.set_store(session, hid, "zepto")
+        session.commit()
+
+    placed = place(client, hid, cart["checkout_id"], "cash:Cash")
+    assert placed.status_code == 409
+    assert "orders from Zepto" in placed.json()["detail"]
+    again = client.post(f"/api/households/{hid}/swiggy/cart", json={})
+    assert again.status_code == 409
+    assert "checkout" not in swiggy["im"].names()

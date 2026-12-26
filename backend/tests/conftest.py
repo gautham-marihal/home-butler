@@ -9,10 +9,12 @@ from home_butler.api.app import create_app
 from home_butler.api.deps import get_agent_locks, get_agent_model, get_now
 from home_butler.db.base import Base
 from home_butler.db.session import get_session, make_engine
+from home_butler.meals import photos
 
 # Test dates: TODAY is a Tuesday, and NOW is 10:00 in India on TODAY
 TODAY = date(2026, 12, 15)
 NOW = datetime(2026, 12, 15, 4, 30, tzinfo=UTC)
+TEST_PHONE = "9000000001"  # a test input: the phone number on order previews
 
 
 # --------------------------------------------------
@@ -60,6 +62,14 @@ def client(session_factory):
     app.dependency_overrides[get_agent_locks] = lambda: locks
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture(autouse=True)
+def dish_photos(monkeypatch, tmp_path):
+    # Tests never reach Unsplash or OpenAI, whatever .env holds; photo tests put fakes in here
+    sources = {"search": None, "report": None, "draw": None, "folder": tmp_path / "dish_photos"}
+    monkeypatch.setattr(photos, "shared_sources", lambda: sources)
+    return sources
 
 
 @pytest.fixture
