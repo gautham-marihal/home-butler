@@ -44,9 +44,15 @@ def rate_from_pack(pack_amount, lasts_days, people):
 # --------------------------------------------------
 
 
-def learn_from_readings(readings, restocks, headcount_on):
-    # readings and restocks are dicts with "day" and "amount".
-    # Between two readings: used = earlier amount + restocked in between - later amount.
+def between(events, start, end):
+    # The amounts of events after start, up to and including end
+    return sum(e["amount"] for e in events if start < e["day"] <= end)
+
+
+def learn_from_readings(readings, restocks, headcount_on, cooked=()):
+    # readings, restocks and cooked are dicts with "day" and "amount".
+    # Between two readings: used = earlier amount + restocked in between - later amount,
+    # less what went into dishes from the food plan (a party is not everyday use).
     # A negative result means a reading was wrong, so that interval is skipped.
     ordered = sorted(readings, key=lambda r: r["day"])
 
@@ -60,12 +66,9 @@ def learn_from_readings(readings, restocks, headcount_on):
         if later["day"] <= earlier["day"]:
             continue
 
-        added = 0
-        for r in restocks:
-            if earlier["day"] < r["day"] <= later["day"]:
-                added += r["amount"]
-
-        used = earlier["amount"] + added - later["amount"]
+        added = between(restocks, earlier["day"], later["day"])
+        for_dishes = between(cooked, earlier["day"], later["day"])
+        used = earlier["amount"] + added - later["amount"] - for_dishes
         eaters = person_days(earlier["day"], later["day"], headcount_on)
         if used < 0 or eaters == 0:
             continue
@@ -89,9 +92,10 @@ def learn_from_readings(readings, restocks, headcount_on):
 # --------------------------------------------------
 
 
-def learn_from_orders(restocks, headcount_on):
+def learn_from_orders(restocks, headcount_on, cooked=()):
     # People re-buy when running low, so everything bought before the latest
-    # purchase was used up between the first and the latest purchase.
+    # purchase was used up between the first and the latest purchase, some of it in
+    # dishes from the food plan, which is not everyday use.
     by_day = {}
     for r in restocks:
         by_day[r["day"]] = by_day.get(r["day"], 0.0) + r["amount"]
@@ -103,6 +107,7 @@ def learn_from_orders(restocks, headcount_on):
     used = 0.0
     for day in days[:-1]:
         used += by_day[day]
+    used = max(used - between(cooked, days[0], days[-1]), 0.0)
 
     eaters = person_days(days[0], days[-1], headcount_on)
     if eaters == 0:

@@ -8,13 +8,20 @@ import type { ShoppingList } from "./types";
 function list(lines: [string, number][]): ShoppingList {
   return {
     source: "plan",
+    store: "swiggy",
+    store_name: "Swiggy",
     checkout_id: null,
+    cart_store: null,
+    cart_store_name: null,
+    fees_extra: false,
     groups: [{ category: "Test", lines: lines.map(([name, quantity]) => ({ name, detail: null, quantity, price_paise: null })) }],
     total_paise: null,
     this_week_paise: 0,
     last_week_paise: 0,
     note: null,
     proposals: [],
+    board: null,
+    dishes: null,
   };
 }
 

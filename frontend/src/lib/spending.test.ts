@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { byDaysLeft, chartPoints } from "./spending";
+import { budgetLine, byDaysLeft, chartPoints } from "./spending";
 import type { PantryRow } from "./types";
 
 // Weeks and pantry rows are test inputs
@@ -28,5 +28,12 @@ describe("spending", () => {
     });
     const sorted = byDaysLeft([row("Rice", 12), row("Salt", null), row("Milk", 1), row("Atta", null)]);
     expect(sorted.map((r) => r.name)).toEqual(["Milk", "Rice", "Atta", "Salt"]);
+  });
+
+  it("works out the budget bar: left, over, and none without a budget", () => {
+    expect(budgetLine(184000, 250000)).toEqual({ budget: 250000, over: false, gap: 66000, share: 74 });
+    expect(budgetLine(300000, 250000)).toEqual({ budget: 250000, over: true, gap: 50000, share: 100 });
+    expect(budgetLine(1000, null)).toBeNull();
+    expect(budgetLine(1000, 0)).toBeNull();
   });
 });

@@ -105,6 +105,7 @@ def make_deps(session_factory, script=(), heard=""):
         "get_photo_reader": lambda: read,
         "get_frames": frames,
         "gateway": None,
+        "zepto": None,
         "locks": {},
         "admins": {ADMIN},
         "bot_username": BOT,

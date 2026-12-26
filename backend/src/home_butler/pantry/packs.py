@@ -3,9 +3,9 @@ import re
 from home_butler.pantry.units import UnitError, to_base
 
 # --------------------------------------------------
-# 1. PACK SIZE FROM SWIGGY'S TEXT
+# 1. PACK SIZE FROM A STORE'S TEXT
 # --------------------------------------------------
-# Swiggy's quantityDescription text, e.g. "500 ml" or "2 x 200 g"
+# Swiggy's quantityDescription or Zepto's packSize, e.g. "500 ml" or "2 x 200 g"
 
 NUMBER = r"(\d+(?:\.\d+)?)"
 MULTI_PACK = re.compile(rf"(\d+)\s*[x\u00d7]\s*{NUMBER}\s*([a-zA-Z]+)")  # "2 x 200 g"

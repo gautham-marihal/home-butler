@@ -1,37 +1,69 @@
-import type { Piece } from "../lib/listdiff";
+import { markItems } from "../lib/listdiff";
+import { replyBlocks } from "../lib/replyblocks";
 
-// The assistant's reply; item names become pills that light up their card
+// The assistant's reply, laid out (paragraphs and lists); the names of items on the board
+// or the list get a soft marker stroke and light up their card when pointed at
 
 export default function ReplyText({
-  pieces,
+  text,
+  names,
   lit,
   onPoint,
 }: {
-  pieces: Piece[];
+  text: string;
+  names: string[];
   lit: string | null;
   onPoint: (item: string | null) => void;
 }) {
+  function words(line: string) {
+    return markItems(line, names).map((piece) =>
+      piece.item ? (
+        <button
+          key={piece.start}
+          type="button"
+          onMouseEnter={() => onPoint(piece.item ?? null)}
+          onMouseLeave={() => onPoint(null)}
+          onFocus={() => onPoint(piece.item ?? null)}
+          onBlur={() => onPoint(null)}
+          className={`-mx-0.5 rounded-[3px] px-0.5 transition-colors ${
+            lit === piece.item ? "bg-accent text-on-accent" : "marked text-ink"
+          }`}
+        >
+          {piece.text}
+        </button>
+      ) : (
+        <span key={piece.start}>{piece.text}</span>
+      ),
+    );
+  }
+
   return (
-    <p className="font-display text-base leading-relaxed whitespace-pre-line sm:text-lg lg:text-xl">
-      {pieces.map((piece) =>
-        piece.item ? (
-          <button
-            key={piece.start}
-            type="button"
-            onMouseEnter={() => onPoint(piece.item ?? null)}
-            onMouseLeave={() => onPoint(null)}
-            onFocus={() => onPoint(piece.item ?? null)}
-            onBlur={() => onPoint(null)}
-            className={`rounded-md px-1 py-0.5 transition ${
-              lit === piece.item ? "bg-accent text-on-accent" : "bg-tint text-ink"
-            }`}
+    <div className="space-y-2.5 font-display text-lg leading-relaxed sm:text-xl">
+      {replyBlocks(text).map((block, index) => {
+        if (block.kind === "p") {
+          return (
+            <p key={index}>
+              {block.lines.map((line, i) => (
+                <span key={i}>
+                  {i > 0 && <br />}
+                  {words(line)}
+                </span>
+              ))}
+            </p>
+          );
+        }
+        const List = block.kind === "ol" ? "ol" : "ul";
+        return (
+          <List
+            key={index}
+            className={`space-y-0.5 pl-5 ${block.kind === "ol" ? "list-decimal" : "list-disc"}`}
           >
-            {piece.text}
-          </button>
-        ) : (
-          <span key={piece.start}>{piece.text}</span>
-        ),
-      )}
-    </p>
+            {block.lines.map((line, i) => (
+              <li key={i}>{words(line)}</li>
+            ))}
+          </List>
+        );
+      })}
+    </div>
   );
 }

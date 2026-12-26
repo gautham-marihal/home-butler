@@ -14,7 +14,8 @@ Telegram bot ─┐                   ┌─ Voice web page + dashboard
                    • Agent (OpenAI for now) with pantry and shopping tools
                    • Pantry, usage and quantity maths (plain, tested code)
                    • SQLite
-                   └── Swiggy Instamart MCP (official)
+                   ├── Swiggy Instamart MCP (official)
+                   └── Zepto MCP (official)
 ```
 
 **Quantity maths** lives in plain code, not in the language model:
@@ -79,11 +80,31 @@ Connecting:
 
 The admin route `POST /api/households/{id}/swiggy/login` still works too. Swiggy allows `http://localhost` only for development, so until Swiggy approves the app the login finishes only in a browser on the computer that runs Pantrio (the bot and the page say so). Real users need Swiggy's approval (HTTPS redirect, and a data agreement because the agent's model provider processes data outside India).
 
+## Zepto
+
+Pantrio also connects to Zepto's official MCP server (`mcp.zepto.co.in/mcp`), next to Swiggy. The connection (login and delivery address), products, the cart, cash-on-delivery orders and spending from Zepto's order history are built.
+
+- **Login**: OAuth 2.1 with PKCE, the same way as Swiggy. Zepto's resource metadata names the login server and the scopes the login asks for; the token is requested for Zepto's MCP server (RFC 8707 `resource`), and logging out revokes it (RFC 7009). Logins last 7 days and are refreshed before they run out. Tokens are stored encrypted with the same `TOKEN_ENCRYPTION_KEY`.
+- **Delivery address**: chosen from the addresses saved in the Zepto app (one is chosen by itself). Only its id and label are kept. Every Zepto session selects that address first, because Zepto picks the store from it.
+- **Which store orders go to**: each household picks Swiggy or Zepto (the store menu in the web app, `/store` in the bot). While Zepto is picked, nothing goes to Swiggy: Swiggy's search, cart, order proposals and Confirm are refused with a plain reason, and the assistant explains how to switch.
+- **Products**: the product board searches the store orders go to. On Zepto, every thing goes in one `search_multiple_products` call. Prices arrive in paise, sponsored results are passed over, and photos come only from Zepto's image server, resized for a card. A product linked to an item (`link_zepto_product`, by Zepto's product variant id) comes first. Picks stay with their store: switching stores keeps them waiting until you switch back.
+- **Following Zepto's rules**: before any Zepto search, the assistant looks at the household's past Zepto products once per conversation and uses their exact names as search words. The code refuses a Zepto search until it has. Dishes are turned into ingredients, and the household's words are never sent to search as they are. Orders will be previewed first and placed only after an explicit confirm, and never retried. Tracking, account settings and support stay in the Zepto app. The connect panel says that Pantrio is AI and can make mistakes.
+- **Cart and orders**: the cart comes from the plan and the Zepto picks you added. Each product's price, stock and quantity limit come from Zepto, the whole cart goes to Zepto in one go, and Zepto's own cart is the review. Pantrio pays only with cash on delivery for now, and only when Zepto offers it. The assistant can only propose an order: you see Zepto's preview (with its fees) and tap **Confirm order**. Pantrio then checks that the cart and cash on delivery are unchanged and sends the order once, never again. If the answer is lost, Pantrio looks for the new order in Zepto's order history; if it can't tell, it asks you to check the Zepto app before ordering again. If Zepto asks where to drop the order, you choose from Zepto's own list. Tracking and cancelling are in the Zepto app.
+- **Spending**: **Bring in past orders** in the Zepto panel (or ask the assistant) reads delivered orders from Zepto's order history, up to 20 a tap, and adds them to Spending with what was paid less refunds. Products matched to a pantry item restock it, so Pantrio learns how fast you use things; the panel offers to match the rest with the assistant. Only reads; nothing changes on Zepto.
+- **Data kept**: ids, the address label, a random device id that Zepto uses as the cart key, and for each order the lines, Zepto's preview and answer words, and its order code. Tool arguments and answers are never logged.
+
+Connecting:
+1. Put `ZEPTO_OAUTH_REDIRECT_URI` (and `TOKEN_ENCRYPTION_KEY`, if it is not set yet) in `.env` (see `.env.example`), and restart.
+2. Send `/zepto` to the bot, or tap **Connect Zepto** at the top of the web app, then **Log in to Zepto**. Log in on Zepto's page with your phone number and the OTP.
+3. Pantrio chooses your delivery address if you have one saved. Otherwise it asks, with a button for each address.
+
+Zepto allows `http://localhost` return addresses, so for now the login finishes in a browser on the computer that runs Pantrio.
+
 ## The agent
 
 The household talks to the agent in plain words ("we have 1 litre of milk left", "my parents are here this weekend", "order for the week, cash"). It runs in this backend on OpenAI's Responses API for now, behind a small provider-neutral interface (`agent/model.py`), so another provider is one more adapter.
 
-- **Tools, not guesses**: 20 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, cart, payment options, order status, order history). When a tool finds Swiggy not connected, logged out or without a delivery address, the bot adds a **Connect Swiggy** or **Choose address** button under the answer, and the page opens its Swiggy panel. Quantities, prices and totals always come from these tools.
+- **Tools, not guesses**: 23 tools over the services above: the plan, stock readings and restocks, "a pack lasts us…", starting estimates, guests and people away, settings, spending and purchases, and Swiggy (status, search, product links, products still to match, products for a dish or a few things, adding them to the list or taking them off, cart, payment options, order status, order history). When a tool finds Swiggy not connected, logged out or without a delivery address, the bot adds a **Connect Swiggy** or **Choose address** button under the answer, and the page opens its Swiggy panel. Quantities, prices and totals always come from these tools.
 - **It cannot order**: `propose_order` only records a proposal (items, total, address, payment). The app shows it with Confirm and Decline; the household's tap calls `POST /api/households/{id}/agent/proposals/{pid}/confirm`, which places the order through the guarded checkout. A proposal is decided once (a double tap orders once); a newer cart withdraws it; the agent is told the outcome at the start of its next turn.
 - **Each tool call is its own change**: committed when it works, rolled back and returned to the model as an error when it doesn't. A turn stops after 12 model calls; one turn at a time per conversation.
 - **Nothing is kept at OpenAI**: requests use `store: false`; the conversation lives in our database and is sent each turn (reasoning comes back encrypted so it can be sent back too).
@@ -104,6 +125,9 @@ The bot runs inside the backend whenever `TELEGRAM_BOT_TOKEN` is set. It uses lo
   - For @mentions to reach it, turn off the bot's privacy mode in @BotFather (`/setprivacy` → Disable). Replies to the bot work either way.
 - **Text**: goes to the agent. Each chat keeps its own conversation; `/new` starts a fresh one.
 - **Swiggy**: `/swiggy` (in a private chat) gives a **Log in to Swiggy** button. After the login the bot says what it brought in and asks for the delivery address with one button per address. Later, `/swiggy` shows where orders go, with **Change address** and **Log in again**.
+- **Zepto**: `/zepto` works the same way: **Log in to Zepto**, then the delivery address, then **Change address** and **Log in again**.
+- **Store**: `/store` shows the store orders go to, with a button for each store to switch.
+- **Phone**: `/phone` shows the phone number on your orders; `/phone 98xxx xxxxx` saves it. An order to confirm shows it too, and Confirm waits until one is saved.
 - **Orders**: a proposed order comes with **Confirm order** and **Decline** buttons.
   - Only a tap places the order, through the same guarded checkout as the API.
   - UPI orders get the payment link and an "I've paid - check" button.
@@ -125,17 +149,27 @@ Setup:
 
 ## Web app
 
-A React + TypeScript page served by the backend at `/app/`, with two tabs. It is built to replace scrolling through search results: you say what you need and get one finished list on one screen.
+A React + TypeScript page served by the backend at `/app/`, with four tabs. It is built to replace scrolling through search results: you say what you need and get one finished list on one screen.
 - **Shop**: tap the mic and say what you need, or type it.
-  - Before there is a list, the screen holds only the assistant (an animated orb), a greeting and the mic on a sound wave.
+  - Light or dark: the moon/sun switch in the header (it follows the device until you pick one; inside Telegram, Telegram's colours are used).
+  - Before there is a list, the first screen greets you with today's date and the time of day, next to the orb on a "plate". Around the plate are the things running low at home, each with **Add** (which asks the assistant to add it), and this week's spending against the budget. The text box sits under the greeting and the mic in the bar below. On a phone it all stacks.
   - With a list, the screen splits: the list on the left as item cards grouped by category (one pick per item, quantities filled in), and the assistant's answer on the right.
+  - Ask for a dish or a few things ("What do I need for white sauce pasta?") and the left side shows **Swiggy products** for it: one card per thing, with the photo, size, price (MRP struck through when lower) and an **Add** button, plus **Add all**. Things already at home or on this week's list are greyed and tagged, with **Add anyway**; sold-out and not-found things say so. The answer stays one or two sentences, with up to three follow-up suggestions from the agent. Added products join the list under "For <dish>" and go into the next Swiggy cart; a toggle switches between the products and the list. The bot shows the same products as a short list with an **Add all** button.
   - Item names in the answer are linked to their cards. Pointing at a name lights up its card, and so does hearing it in the spoken reply. Items the last request added or changed are tagged **New** or **Updated**.
   - The bar along the bottom holds the totals (this week against last week), the mic and **Order this list**. The sound wave follows your voice while you speak and the reply while it plays.
   - The recording goes to the backend, which turns it into text (OpenAI, `TRANSCRIBE_MODEL`) and speaks the answer (ElevenLabs), like voice notes in the bot.
-  - A proposed order opens a review (items, total, address, payment) with **Confirm order** and **Decline**. Only Confirm places it, through the same guarded checkout. UPI orders show the payment link and an "I've paid – check" button.
+  - A proposed order opens the order preview page: every product with its size, packs and prices; the store's bill (items, discount, delivery and other fees, total to pay) and how it is paid; and the name, phone number and full address it goes to. The name and address are read from the store when the page opens and never stored; the phone number is saved once for the household, right there (or `/phone` in the bot), because the stores do not share theirs. **Confirm order** waits until a phone number is saved. Only Confirm places the order, through the same guarded checkout. UPI orders show the payment link and an "I've paid – check" button.
   - The page shares the conversation of your private chat with the bot.
-- **Spending**: this week against the weekly budget, spending by week (chart or table), what is left at home with days left, and recent purchases.
-- **Swiggy button** (top right): **Connect Swiggy**, **Choose address**, or where orders go once set. It opens a panel that logs in on Swiggy's page, notices by itself when the login is done, lets you pick the address, and offers to match past products. On a phone it shows "Swiggy" with a dot.
+- **Cart**: what your next order holds, from the store you chose: the plan's items (the packs Pantrio worked out) and the products you added, with photos, prices and a total. Tap **+** or **−** to buy more or fewer packs of a product (at one pack, **−** takes it off); you can also ask the assistant ("make it 3 packs of butter"). **Order this list** hands over to the assistant on the Shop page. While an order waits for your OK its cart is locked, with **Review order**.
+- **Meals**: party ideas and the food plan.
+  - Tell the assistant who is coming and what to make ("5 extra people are coming on Saturday, I need snacks"). The Shop page shows up to 6 dishes as cards, with a photo, the time it takes and how many ingredients are already at home; filters pick quick, veg, or what uses most of what is at home. A card opens the recipe: a people stepper, the ingredients for that many people (each marked at home, to buy or a staple) and the method.
+  - **Plan** puts a dish on the food plan; **Add missing ingredients** adds the packs still needed to the list, from the store orders go to (on Zepto it searches with your past product names).
+  - The Meals tab lists planned dishes by day. **Cooked** takes what was used off the pantry (change the amounts first if you used more or less) and moves the dish to the cooked history, with **Undo**.
+  - Photos come from Unsplash, credited to the photographer, when `UNSPLASH_ACCESS_KEY` is set; otherwise an AI picture from `IMAGE_MODEL`, marked as AI; with neither, a tile with the dish's first letter. Recipes are written by the assistant, so the recipe sheet says so.
+- **Spending**: this week against last week and the weekly budget (with a bar showing what is left), spending by week (chart or table), what is left at home with days left and a meter each, and recent purchases.
+- **Store menu** (top right): one button for the store orders go to, Swiggy or Zepto, with a dot (green: connected with an address, red: something to do) and where it delivers. It opens a menu to switch stores and to connect or manage each one. Choosing a store that isn't set up yet opens its panel. A store's panel logs in on the store's page, notices by itself when the login is done and lets you pick the address. The Swiggy panel also offers to match past products; the Zepto panel brings in past orders. The choice is saved for the household, so the bot and the assistant use it too.
+
+The look ("Calm kitchen"): a warm paper page in light mode and a green-black one in dark mode, Fraunces for titles and the assistant's words, Inter for the rest, and basil green as the one accent. Inside Telegram the page takes Telegram's theme colours. Both fonts are self-hosted (`@fontsource-variable/*`), so no font CDN is contacted.
 
 Signing in goes through Telegram, with no passwords:
 - **Inside Telegram** (Mini App): open it with the bot's **Open Pantrio** menu button. The page sends the data Telegram signed for it, and the backend checks the signature with the bot token.
@@ -151,6 +185,13 @@ Telegram needs an HTTPS address for the Mini App. On a home PC that comes from a
 
 The address changes each time the tunnel starts. The admin API (`/api`, `/docs`, `/redoc`, `/openapi.json`) answers only requests from this machine or its local network, never through the tunnel. Through the tunnel only `/web` (signed-in) and `/app` are open.
 
+Every answer carries security headers:
+- a Content Security Policy: the page runs only its own scripts and Telegram's Mini App script, shows photos only from Swiggy, and can be framed only by Telegram;
+- `nosniff`, `Referrer-Policy: no-referrer`, and a permissions policy that allows only the microphone;
+- `Cache-Control: no-store` on `/web` and `/auth`.
+
+A visitor can start at most 10 web logins in 5 minutes. Product photos are kept only when they come over https from Swiggy's servers.
+
 ## Project layout
 
 ```
@@ -162,10 +203,13 @@ backend/
     core/         settings, errors, clock and time zones, money, logging
     db/           SQLAlchemy models and sessions (SQLite: foreign keys on, WAL)
     households/   households, members, guests and people away
+    meals/        party ideas and recipes scaled to the pantry, the food plan, cooked dishes, dish photos
     inputs/       voice notes to text, photos and video frames read into lists, Save/Cancel
     pantry/       units, headcount, usage, planner (pure maths); items, estimates, plan
     spending/     purchases and weekly spending
     swiggy/       login, MCP tools and retries, products, cart, guarded checkout, order history
+    shopping/     the product board, from the store orders go to (Swiggy or Zepto)
+    zepto/        login, MCP tools and retries, delivery address, products, cart, cash-on-delivery orders, order history
     web/          the web app's sign-in (Mini App data, codes via the bot, sessions) and views
   migrations/     Alembic migrations
   tests/          unit/, integration/, api/
@@ -173,7 +217,7 @@ backend/
 frontend/         the web app: React + TypeScript (Vite, Tailwind, Recharts), tests with Vitest
   src/lib/        API calls, money, recording, Telegram
   src/components/ orb, sound wave, item cards and list board, assistant panel, bottom bar, order review, spending chart
-  src/pages/      Login, Shop, Spending
+  src/pages/      Login, Shop, Cart, Meals, Spending
 scripts/          tunnel.ps1 (public HTTPS address for the Mini App)
 .github/          CI, security, release, Dependabot, PR template
 Dockerfile, docker-compose.yml
@@ -240,5 +284,8 @@ The image runs as a non-root user, applies migrations on start, has a health che
 3. ✅ Agent with pantry and shopping tools; first-time estimates from published Indian figures
 4. ✅ Telegram bot: text, voice notes, photos, bills, kitchen videos; invites and family groups
 5. ✅ Voice shopping page + dashboard (React + TypeScript), Telegram Mini App
+5.3 🔶 Zepto next to Swiggy: login, delivery address, products, cart, cash-on-delivery orders, spending and the security check done; the first real order is still to be seen
+5.4 ✅ Party ideas and the food plan: dishes with recipes for the people coming, missing ingredients to the list, cooked dishes taken off the pantry
+5.5 ✅ Order preview page: items and prices, the store's bill, name, phone number and address before Confirm
 6. Scheduler: weekly list, low-stock alerts, spend summary
 7. Deployment on AWS

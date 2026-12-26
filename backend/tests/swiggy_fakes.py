@@ -303,7 +303,84 @@ class FakeToolSession:
 
 
 # --------------------------------------------------
-# 3. GATEWAY WITH THE FAKES
+# 3. A CATALOGUE FOR THE BOARD OF PICKS
+# --------------------------------------------------
+# Search answers by query, for show_products. Names, prices and photo addresses are test
+# inputs; the photo host is Swiggy's, so the resizing can be checked.
+
+TEST_IMAGES = "https://media-assets.swiggy.com/swiggy/image/upload/test/"
+
+
+def fake_product(spin, name, size, price, in_stock=True):
+    return {
+        "displayName": name,
+        "brand": "Test Brand",
+        "inStock": in_stock,
+        "isAvail": True,
+        "productId": f"prod-{spin}",
+        "parentProductId": f"parent-{spin}",
+        "variations": [
+            {
+                "spinId": spin,
+                "skuId": f"sku-{spin}",
+                "quantityDescription": size,
+                "displayName": name,
+                "brandName": "Test Brand",
+                "price": {"mrp": price, "offerPrice": price},
+                "isInStockAndAvailable": in_stock,
+                "imageUrl": f"{TEST_IMAGES}{spin}.png",
+            }
+        ],
+    }
+
+
+PASTA_SEARCHES = {
+    "penne pasta": [
+        fake_product("spin-penne-out", "Test Penne Sold Out", "500 g", 95.0, in_stock=False),
+        fake_product("spin-penne-500", "Test Penne", "500 g", 99.0),
+    ],
+    "butter": [fake_product("spin-butter-100", "Test Butter", "100 g", 56.0)],
+    "milk": [fake_product("spin-milk-500", "Test Toned Milk", "500 ml", 30.0)],
+    "cheese": [fake_product("spin-cheese-200", "Test Cheese", "200 g", 120.0, in_stock=False)],
+    "saffron": [],
+}
+
+# The same products in the cart's catalogue, so they can go into a test cart
+PASTA_CART = {
+    "spin-penne-500": {
+        "skuId": "sku-spin-penne-500",
+        "itemName": "Test Penne",
+        "itemVariant": "500 g",
+        "mrp": 99.0,
+        "price": 99.0,
+    },
+    "spin-butter-100": {
+        "skuId": "sku-spin-butter-100",
+        "itemName": "Test Butter",
+        "itemVariant": "100 g",
+        "mrp": 56.0,
+        "price": 56.0,
+    },
+}
+
+
+def search_by_query(searches):
+    # A search_products handler answering from searches (query -> products)
+    def search(args):
+        return {"nextOffset": "", "products": searches.get(args["query"].lower(), [])}
+
+    return search
+
+
+def stock_pasta(im, monkeypatch):
+    # The fake Instamart searches and sells the pasta products
+    im.handlers["search_products"] = search_by_query(PASTA_SEARCHES)
+    for spin, product in PASTA_CART.items():
+        monkeypatch.setitem(PRODUCTS, spin, product)
+
+
+# --------------------------------------------------
+# 4. GATEWAY WITH THE FAKES
 # --------------------------------------------------
 
 

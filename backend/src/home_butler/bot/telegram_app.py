@@ -28,7 +28,18 @@ from home_butler.inputs.voice import MAX_BYTES
 
 log = logging.getLogger("home_butler.bot")
 
-COMMANDS = ["start", "newhousehold", "invite", "link", "swiggy", "new", "help"]
+COMMANDS = [
+    "start",
+    "newhousehold",
+    "invite",
+    "link",
+    "swiggy",
+    "zepto",
+    "store",
+    "phone",
+    "new",
+    "help",
+]
 
 
 # --------------------------------------------------

@@ -36,8 +36,16 @@ MAX_ATTEMPTS = 4
 RETRY_BUDGET_S = 30.0
 READ_TIMEOUT_S = 60.0  # check_payment_status holds the request for about 19 s
 
-AUTH_STATUSES = {401, 403, 419}  # 419: Swiggy session revoked
-AUTH_RPC_CODES = {-32001, -32003}
+AUTH_STATUSES = {401, 419}  # 419: Swiggy session revoked
+AUTH_RPC_CODES = {-32001}
+# 403 / -32003: the login is valid but Swiggy refuses it (access taken away or not given).
+# A new login does not help, so this is not a login error.
+FORBIDDEN_STATUS = 403
+FORBIDDEN_RPC_CODE = -32003
+FORBIDDEN_MESSAGE = (
+    "Swiggy is refusing Pantrio's requests for this account right now (403 Forbidden). "
+    "Your Swiggy login is fine, so logging in again will not help"
+)
 RATE_LIMITED_RPC_CODE = -32000
 
 
@@ -62,6 +70,11 @@ class SwiggyAuthError(SwiggyError):
     pass
 
 
+class SwiggyForbiddenError(SwiggyError):
+    # Swiggy accepted the login but refuses the request: only Swiggy can change that
+    pass
+
+
 class SwiggyRateLimitError(SwiggyError):
     def __init__(self, message, retry_after=None):
         super().__init__(message)
@@ -75,6 +88,8 @@ class SwiggyUnavailableError(SwiggyError):
 
 def classify(exc, status, retry_after):
     # Turn an MCP error (and the HTTP status we saw) into one of our errors
+    if status == FORBIDDEN_STATUS or exc.code == FORBIDDEN_RPC_CODE:
+        return SwiggyForbiddenError(FORBIDDEN_MESSAGE)
     if status in AUTH_STATUSES or exc.code in AUTH_RPC_CODES:
         return SwiggyAuthError("The Swiggy login has expired; log in again")
     if status == 429 or (status is None and exc.code == RATE_LIMITED_RPC_CODE):

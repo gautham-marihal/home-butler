@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -8,42 +9,100 @@ from urllib.parse import urlsplit
 
 import httpx2
 from fastapi import FastAPI, status
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 from home_butler import __version__
 from home_butler.agent.model import AgentBusyError, AgentUnavailableError
 from home_butler.api.deps import (
+    DishPhotosDep,
     get_agent_locks,
     get_agent_model,
     get_photo_reader,
     get_speaker,
     get_swiggy,
     get_transcriber,
+    get_zepto,
 )
-from home_butler.api.routes import agent, health, households, items, plan, spending, swiggy, web
+from home_butler.api.routes import (
+    agent,
+    health,
+    households,
+    items,
+    plan,
+    spending,
+    swiggy,
+    web,
+    zepto,
+)
 from home_butler.bot.telegram_app import build_bot, start_bot, stop_bot
 from home_butler.core.config import admin_ids, get_settings
-from home_butler.core.errors import ConflictError, NotFoundError, NotReadyError
+from home_butler.core.errors import (
+    ConflictError,
+    NotFoundError,
+    NotReadyError,
+    TooManyRequestsError,
+)
 from home_butler.core.logging import configure_logging, request_id
 from home_butler.db.session import get_sessionmaker
 from home_butler.inputs.video import extract_frames
+from home_butler.meals import photos
 from home_butler.swiggy.oauth import OAuthError
 from home_butler.swiggy.tools import (
     SwiggyAuthError,
+    SwiggyForbiddenError,
     SwiggyRateLimitError,
     SwiggyToolError,
     SwiggyUnavailableError,
 )
 from home_butler.web.auth import AuthError
+from home_butler.zepto.oauth import OAuthError as ZeptoOAuthError
+from home_butler.zepto.tools import (
+    ZeptoAuthError,
+    ZeptoForbiddenError,
+    ZeptoRateLimitError,
+    ZeptoToolError,
+    ZeptoUnavailableError,
+)
 
 DEFAULT_SWIGGY_CALLBACK = "/auth/swiggy/callback"
+DEFAULT_ZEPTO_CALLBACK = "/auth/zepto/callback"
 
 # The admin API and its docs answer only on this machine, never through the tunnel
 LOCAL_ONLY = ("/api", "/docs", "/redoc", "/openapi.json")
 # Headers a proxy or tunnel adds (cloudflared sets Cf-Connecting-Ip and X-Forwarded-For)
 PROXY_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "forwarded", "x-real-ip")
+
+# A request id from the caller is kept only when it is short and plain (it goes in the logs)
+SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+# What the web app may load: its own files, Telegram's Mini App script, Swiggy's and
+# Zepto's product photos, Unsplash's dish photos and the spoken reply (a data: URL).
+# Only Telegram may show it inside a frame.
+APP_POLICY = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self' https://telegram.org",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https://*.swiggy.com https://cdn.zeptonow.com "
+        "https://images.unsplash.com",
+        "media-src 'self' data: blob:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+    )
+)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "microphone=(self), camera=(), geolocation=(), payment=()",
+}
+# Answers about the household are never kept by a browser or proxy cache
+PRIVATE_PATHS = ("/web", "/auth")
+PICTURE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
 log = logging.getLogger("home_butler.http")
 
@@ -71,6 +130,7 @@ async def telegram_lifespan(app):
         "get_photo_reader": get_photo_reader,
         "get_frames": extract_frames,
         "gateway": get_swiggy(),
+        "zepto": get_zepto(),
         "locks": get_agent_locks(),
         "admins": admin_ids(settings),
         "sessions": get_sessionmaker(),
@@ -109,6 +169,7 @@ def create_app(with_bot=False):
     app = FastAPI(title="Home Butler", version=__version__, lifespan=lifespan)
     app.state.bot_username = None
     app.state.bot = None
+    app.state.login_starts = {}  # caller -> when they last started a web login
 
     # --------------------------------------------------
     # 1. LOG EVERY REQUEST
@@ -116,7 +177,8 @@ def create_app(with_bot=False):
 
     @app.middleware("http")
     async def log_requests(request, call_next):
-        rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        given = request.headers.get("X-Request-ID", "")
+        rid = given if SAFE_REQUEST_ID.fullmatch(given) else uuid.uuid4().hex[:12]
         token = request_id.set(rid)
         started = time.perf_counter()
         try:
@@ -135,6 +197,19 @@ def create_app(with_bot=False):
             raise
         finally:
             request_id.reset(token)
+
+    @app.middleware("http")
+    async def security_headers(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        # The admin docs (this PC only) load their page from a CDN, so no policy there
+        if not path.startswith(LOCAL_ONLY):
+            response.headers.setdefault("Content-Security-Policy", APP_POLICY)
+        if path.startswith(PRIVATE_PATHS):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.middleware("http")
     async def admin_api_only_here(request, call_next):
@@ -164,6 +239,10 @@ def create_app(with_bot=False):
     async def conflict(request, exc):
         return error_response(status.HTTP_409_CONFLICT, exc)
 
+    @app.exception_handler(TooManyRequestsError)
+    async def too_many(request, exc):
+        return error_response(status.HTTP_429_TOO_MANY_REQUESTS, exc, "too_many")
+
     @app.exception_handler(IntegrityError)
     async def integrity(request, exc):
         log.warning("Integrity error: %s", exc.orig)
@@ -182,6 +261,11 @@ def create_app(with_bot=False):
     async def swiggy_login(request, exc):
         # Tells clients to log in to Swiggy again
         return error_response(status.HTTP_409_CONFLICT, exc, "swiggy_login_needed")
+
+    @app.exception_handler(SwiggyForbiddenError)
+    async def swiggy_forbidden(request, exc):
+        # The login is fine but Swiggy refuses it: clients must not ask for a new login
+        return error_response(status.HTTP_409_CONFLICT, exc, "swiggy_forbidden")
 
     @app.exception_handler(SwiggyToolError)
     async def swiggy_refused(request, exc):
@@ -203,11 +287,49 @@ def create_app(with_bot=False):
 
     @app.exception_handler(SwiggyUnavailableError)
     @app.exception_handler(OAuthError)
-    @app.exception_handler(httpx2.HTTPError)
     async def swiggy_down(request, exc):
         log.warning("Swiggy unavailable: %s", exc)
         message = f"Swiggy could not be reached: {exc}"
         return error_response(status.HTTP_502_BAD_GATEWAY, message, "swiggy_down")
+
+    # Zepto's errors, the same way
+    @app.exception_handler(ZeptoAuthError)
+    async def zepto_login(request, exc):
+        return error_response(status.HTTP_409_CONFLICT, exc, "zepto_login_needed")
+
+    @app.exception_handler(ZeptoForbiddenError)
+    async def zepto_forbidden(request, exc):
+        # The login is fine but Zepto refuses it: clients must not ask for a new login
+        return error_response(status.HTTP_409_CONFLICT, exc, "zepto_forbidden")
+
+    @app.exception_handler(ZeptoToolError)
+    async def zepto_refused(request, exc):
+        return error_response(status.HTTP_409_CONFLICT, exc, "zepto_refused")
+
+    @app.exception_handler(ZeptoRateLimitError)
+    async def zepto_busy(request, exc):
+        headers = None
+        if exc.retry_after:
+            headers = {"Retry-After": str(round(exc.retry_after))}
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": str(exc), "error": "zepto_busy"},
+            headers=headers,
+        )
+
+    @app.exception_handler(ZeptoUnavailableError)
+    @app.exception_handler(ZeptoOAuthError)
+    async def zepto_down(request, exc):
+        log.warning("Zepto unavailable: %s", exc)
+        message = f"Zepto could not be reached: {exc}"
+        return error_response(status.HTTP_502_BAD_GATEWAY, message, "zepto_down")
+
+    @app.exception_handler(httpx2.HTTPError)
+    async def store_down(request, exc):
+        # A network error from either store's login server
+        log.warning("Store unavailable: %s", type(exc).__name__)
+        message = f"The store could not be reached: {type(exc).__name__}"
+        return error_response(status.HTTP_502_BAD_GATEWAY, message, "store_down")
 
     # --------------------------------------------------
     # 4. AGENT MODEL ERRORS (not set up is a NotReadyError: 409)
@@ -226,7 +348,7 @@ def create_app(with_bot=False):
     # --------------------------------------------------
 
     app.include_router(health.router)
-    for module in (households, items, plan, spending, swiggy, agent):
+    for module in (households, items, plan, spending, swiggy, zepto, agent):
         app.include_router(module.router, prefix="/api")
     app.include_router(web.router)
 
@@ -241,6 +363,30 @@ def create_app(with_bot=False):
         response_class=HTMLResponse,
         include_in_schema=False,
     )
+
+    # The same for Zepto's login
+    redirect = settings.zepto_oauth_redirect_uri
+    callback_path = urlsplit(redirect).path if redirect else DEFAULT_ZEPTO_CALLBACK
+    app.add_api_route(
+        callback_path or DEFAULT_ZEPTO_CALLBACK,
+        zepto.login_callback,
+        methods=["GET"],
+        response_class=HTMLResponse,
+        include_in_schema=False,
+    )
+
+    # AI pictures of dishes, for the app's <img> tags (which send no sign-in). They show a
+    # dish, nothing about a household, and their names are random.
+    @app.get("/dish-photos/{file_name}", include_in_schema=False)
+    def dish_photo(file_name: str, sources: DishPhotosDep):
+        path = photos.picture_path(sources["folder"], file_name)
+        if path is None:
+            raise NotFoundError("No such picture")
+        return FileResponse(
+            path,
+            media_type=PICTURE_TYPES[path.suffix],
+            headers={"Cache-Control": "public, max-age=604800, immutable"},
+        )
 
     # The built web app (npm run build in frontend/), when it is there
     dist = Path(settings.frontend_dist)

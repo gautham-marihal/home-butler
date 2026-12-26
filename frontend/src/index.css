@@ -1,51 +1,82 @@
 @import "tailwindcss";
 
-/* Colours: Telegram's theme inside Telegram (it sets --tg-theme-*), our own warm light
-   and dark outside it. Chart colours follow the dataviz reference palette. */
+/* --------------------------------------------------
+   1. COLOURS ("Calm kitchen")
+   Inside Telegram the page takes Telegram's theme (it sets --tg-theme-*); outside it, a
+   warm paper light and a deep green-black dark. Basil green is the one accent; saffron
+   only marks a saving. Soft tints are mixed from the accent so Telegram themes match.
+   -------------------------------------------------- */
 :root {
   color-scheme: light;
-  --page: var(--tg-theme-secondary-bg-color, #f5f2ed);
+  --page: var(--tg-theme-secondary-bg-color, #f3efe7);
   --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
-  --ink: var(--tg-theme-text-color, #1d1c1a);
-  --hint: var(--tg-theme-hint-color, #6b665f);
-  --accent: var(--tg-theme-button-color, #1f7a54);
+  --ink: var(--tg-theme-text-color, #1a1c19);
+  --hint: var(--tg-theme-hint-color, #5f625c);
+  --accent: var(--tg-theme-button-color, #1e6a48);
   --on-accent: var(--tg-theme-button-text-color, #ffffff);
-  --link: var(--tg-theme-link-color, #1f7a54);
-  --danger: var(--tg-theme-destructive-text-color, #c62f30);
-  --line: color-mix(in srgb, var(--hint) 20%, transparent);
-  --tint: color-mix(in srgb, var(--accent) 9%, var(--card));
-  --series-1: #257de0;
-  --critical: #dc3c3d;
+  --link: var(--tg-theme-link-color, #17573b);
+  --danger: var(--tg-theme-destructive-text-color, #b42828);
+  --line: color-mix(in srgb, var(--ink) 9%, transparent);
+  --tint: color-mix(in srgb, var(--accent) 12%, var(--card));
+  --marker: color-mix(in srgb, var(--accent) 17%, var(--card));
+  --track: color-mix(in srgb, var(--ink) 6%, transparent);
+  --tile: #f2efe8; /* behind product photos, which come on white */
+  --save-bg: #fbedd9;
+  --save-ink: #8a4a06;
+  --series-1: #6f9d87; /* past weeks; this week is the accent */
+  --series-now: var(--accent);
+  --critical: #c13434;
+  --lift: 0 1px 2px rgb(26 28 25 / 0.05), 0 8px 24px -12px rgb(26 28 25 / 0.14);
+  --lift-high: 0 2px 4px rgb(26 28 25 / 0.06), 0 18px 40px -16px rgb(26 28 25 / 0.24);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:where(:not([data-theme="light"])) {
     color-scheme: dark;
-    --page: var(--tg-theme-secondary-bg-color, #111312);
-    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #1a1d1b));
-    --ink: var(--tg-theme-text-color, #efede9);
-    --hint: var(--tg-theme-hint-color, #9d9890);
-    --accent: var(--tg-theme-button-color, #23845a);
-    --link: var(--tg-theme-link-color, #5cc99a);
-    --danger: var(--tg-theme-destructive-text-color, #eb6263);
-    --tint: color-mix(in srgb, var(--accent) 18%, var(--card));
-    --series-1: #338ced;
+    --page: var(--tg-theme-secondary-bg-color, #0f1110);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #181b19));
+    --ink: var(--tg-theme-text-color, #eeede8);
+    --hint: var(--tg-theme-hint-color, #a3a69f);
+    --accent: var(--tg-theme-button-color, #1f7a51);
+    --link: var(--tg-theme-link-color, #8ed5ae);
+    --danger: var(--tg-theme-destructive-text-color, #ef7070);
+    --tint: color-mix(in srgb, var(--accent) 20%, var(--card));
+    --marker: color-mix(in srgb, var(--accent) 32%, var(--card));
+    --tile: #ebe8e1;
+    --save-bg: #33261a;
+    --save-ink: #f0b46a;
+    --series-1: #4a8566;
+    --series-now: #6fcf9c;
+    --critical: #ef7070;
+    --lift: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 28px -14px rgb(0 0 0 / 0.6);
+    --lift-high: 0 2px 4px rgb(0 0 0 / 0.35), 0 20px 44px -16px rgb(0 0 0 / 0.7);
   }
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --page: var(--tg-theme-secondary-bg-color, #111312);
-  --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #1a1d1b));
-  --ink: var(--tg-theme-text-color, #efede9);
-  --hint: var(--tg-theme-hint-color, #9d9890);
-  --accent: var(--tg-theme-button-color, #23845a);
-  --link: var(--tg-theme-link-color, #5cc99a);
-  --danger: var(--tg-theme-destructive-text-color, #eb6263);
-  --tint: color-mix(in srgb, var(--accent) 18%, var(--card));
-  --series-1: #338ced;
+  --page: var(--tg-theme-secondary-bg-color, #0f1110);
+  --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #181b19));
+  --ink: var(--tg-theme-text-color, #eeede8);
+  --hint: var(--tg-theme-hint-color, #a3a69f);
+  --accent: var(--tg-theme-button-color, #1f7a51);
+  --link: var(--tg-theme-link-color, #8ed5ae);
+  --danger: var(--tg-theme-destructive-text-color, #ef7070);
+  --tint: color-mix(in srgb, var(--accent) 20%, var(--card));
+  --marker: color-mix(in srgb, var(--accent) 32%, var(--card));
+  --tile: #ebe8e1;
+  --save-bg: #33261a;
+  --save-ink: #f0b46a;
+  --series-1: #4a8566;
+  --series-now: #6fcf9c;
+  --critical: #ef7070;
+  --lift: 0 1px 2px rgb(0 0 0 / 0.3), 0 10px 28px -14px rgb(0 0 0 / 0.6);
+  --lift-high: 0 2px 4px rgb(0 0 0 / 0.35), 0 20px 44px -16px rgb(0 0 0 / 0.7);
 }
 
+/* --------------------------------------------------
+   2. TOKENS FOR TAILWIND AND TYPE
+   -------------------------------------------------- */
 @theme inline {
   --color-page: var(--page);
   --color-card: var(--card);
@@ -57,16 +88,43 @@
   --color-danger: var(--danger);
   --color-line: var(--line);
   --color-tint: var(--tint);
-  /* The assistant speaks in a book serif, the rest of the page in the system sans */
-  --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --color-marker: var(--marker);
+  --color-track: var(--track);
+  --color-tile: var(--tile);
+  --color-save-bg: var(--save-bg);
+  --color-save-ink: var(--save-ink);
+  --shadow-lift: var(--lift);
+  --shadow-lift-high: var(--lift-high);
+  /* Pantrio speaks and titles in Fraunces; the rest of the page is Inter */
+  --font-display: "Fraunces Variable", "Iowan Old Style", Georgia, serif;
+  --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
 body {
   margin: 0;
   background: var(--page);
   color: var(--ink);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: var(--font-sans);
+  font-feature-settings: "cv11", "ss01";
   -webkit-font-smoothing: antialiased;
+}
+
+/* Titles: the display serif, tight and slightly soft */
+.title {
+  font-family: var(--font-display);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.08;
+}
+
+/* An item name in Pantrio's words: a soft marker stroke under the lower half */
+.marked {
+  box-shadow: inset 0 -0.42em 0 var(--marker);
+}
+
+/* Money and counts line up */
+.money {
+  font-variant-numeric: tabular-nums;
 }
 
 :focus-visible {
@@ -181,11 +239,111 @@ body {
   animation: rise-in 0.35s ease-out both;
 }
 
+/* --------------------------------------------------
+   Motion for the board and the dock: cards rise in one after another, lift on hover;
+   the mic has a soft halo, which pulses while listening.
+   -------------------------------------------------- */
+.card-lift {
+  transition:
+    transform 0.25s ease,
+    translate 0.3s ease,
+    box-shadow 0.25s ease;
+}
+
+@media (hover: hover) {
+  .card-lift:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--lift-high);
+  }
+}
+
+.stagger > * {
+  animation: rise-in 0.4s ease-out both;
+}
+
+.stagger > :nth-child(2) { animation-delay: 40ms; }
+.stagger > :nth-child(3) { animation-delay: 80ms; }
+.stagger > :nth-child(4) { animation-delay: 120ms; }
+.stagger > :nth-child(5) { animation-delay: 160ms; }
+.stagger > :nth-child(6) { animation-delay: 200ms; }
+.stagger > :nth-child(7) { animation-delay: 240ms; }
+.stagger > :nth-child(n + 8) { animation-delay: 280ms; }
+
+.mic-halo {
+  box-shadow:
+    0 0 0 6px color-mix(in srgb, var(--accent) 14%, transparent),
+    0 12px 28px -10px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+.mic-halo[aria-pressed="true"] {
+  animation: halo 1.4s ease-out infinite;
+}
+
+@keyframes halo {
+  0% {
+    box-shadow:
+      0 0 0 0 color-mix(in srgb, var(--accent) 35%, transparent),
+      0 12px 28px -10px color-mix(in srgb, var(--accent) 70%, transparent);
+  }
+  100% {
+    box-shadow:
+      0 0 0 18px transparent,
+      0 12px 28px -10px color-mix(in srgb, var(--accent) 70%, transparent);
+  }
+}
+
+/* The big orb on the first screen sits in a soft glow with one thin ring */
+.orb-glow::before {
+  content: "";
+  position: absolute;
+  inset: -35%;
+  border-radius: 9999px;
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent) 0%, transparent 65%);
+}
+
+.orb-glow::after {
+  content: "";
+  position: absolute;
+  inset: -14%;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* The first screen's plate: the dashed ring turns very slowly, and on a wide screen the
+   cards around the rim float a little, each at its own pace */
+.plate-spin {
+  animation: orb-swirl 90s linear infinite;
+}
+
+@keyframes float {
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@media (min-width: 80rem) {
+  .float-1 { animation: float 7s ease-in-out infinite; }
+  .float-2 { animation: float 8s ease-in-out 1.2s infinite; }
+  .float-3 { animation: float 9s ease-in-out 2.4s infinite; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .orb,
   .orb::after,
   .orb-ring,
-  .rise-in {
+  .rise-in,
+  .stagger > *,
+  .mic-halo[aria-pressed="true"],
+  .plate-spin,
+  .float-1,
+  .float-2,
+  .float-3 {
     animation: none;
+  }
+
+  .card-lift,
+  .card-lift:hover {
+    transition: none;
+    transform: none;
   }
 }

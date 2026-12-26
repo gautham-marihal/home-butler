@@ -12,7 +12,10 @@ from home_butler.db.session import get_session
 from home_butler.inputs.photos import make_photo_reader
 from home_butler.inputs.speech import make_speaker
 from home_butler.inputs.voice import make_transcriber
+from home_butler.meals import photos
 from home_butler.swiggy.gateway import SwiggyGateway, gateway_from_settings
+from home_butler.zepto.gateway import ZeptoGateway
+from home_butler.zepto.gateway import gateway_from_settings as zepto_gateway_from_settings
 
 # --------------------------------------------------
 # 1. SHARED DEPENDENCIES (tests replace these)
@@ -28,6 +31,12 @@ def get_now():
 def get_swiggy():
     # The way to Swiggy, shared by all requests
     return gateway_from_settings(get_settings())
+
+
+@lru_cache
+def get_zepto():
+    # The way to Zepto, shared by all requests
+    return zepto_gateway_from_settings(get_settings())
 
 
 @lru_cache
@@ -54,6 +63,11 @@ def get_photo_reader():
     return make_photo_reader(get_settings())
 
 
+def get_dish_photos():
+    # Where dish photos come from (Unsplash, OpenAI pictures), from .env
+    return photos.shared_sources()
+
+
 @lru_cache
 def get_agent_locks():
     # One lock per conversation id, so a conversation answers one message at a time
@@ -67,5 +81,7 @@ def get_agent_locks():
 SessionDep = Annotated[Session, Depends(get_session)]
 NowDep = Annotated[datetime, Depends(get_now)]
 SwiggyDep = Annotated[SwiggyGateway, Depends(get_swiggy)]
+ZeptoDep = Annotated[ZeptoGateway, Depends(get_zepto)]
 AgentModelDep = Annotated[object, Depends(get_agent_model)]
 AgentLocksDep = Annotated[dict, Depends(get_agent_locks)]
+DishPhotosDep = Annotated[dict, Depends(get_dish_photos)]

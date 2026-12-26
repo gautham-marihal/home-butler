@@ -1,4 +1,4 @@
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 from home_butler.core.errors import ConflictError, NotFoundError
 from home_butler.core.money import to_rupees
@@ -7,15 +7,19 @@ from home_butler.db.models import (
     CheckoutStatus,
     ConfirmationStatus,
     SwiggyCheckout,
+    ZeptoOrder,
 )
+from home_butler.households.service import STORES, require_phone, require_store
 from home_butler.swiggy import checkout as checkout_service
 from home_butler.swiggy.accounts import get_account
 from home_butler.swiggy.cart import get_checkout
+from home_butler.zepto import accounts as zepto_accounts
+from home_butler.zepto import checkout as zepto_checkout
 
-# Orders the agent proposes and only the household can place.
+# Orders the agent proposes and only the household can place, on Swiggy or Zepto.
 # The model calls propose; the app shows the summary with Confirm and Decline buttons, and
-# confirm places the order through the guarded checkout. A proposal is decided only once:
-# pending -> decided is a single UPDATE, so a double tap cannot order twice.
+# confirm places the order through that store's guarded checkout. A proposal is decided only
+# once: pending -> decided is a single UPDATE, so a double tap cannot order twice.
 
 # The checkout is still as it was reviewed (or was replaced): nothing reached Swiggy
 NOTHING_SENT = (CheckoutStatus.REVIEWED, CheckoutStatus.SUPERSEDED)
@@ -58,16 +62,7 @@ async def propose(
     if choice is None:
         raise ConflictError("That payment option is not offered now; check payment_options")
 
-    # One open proposal per household: the newest replaces the others (the agent knows)
-    session.execute(
-        update(AgentConfirmation)
-        .where(
-            AgentConfirmation.household_id == household_id,
-            AgentConfirmation.status == ConfirmationStatus.PENDING,
-        )
-        .values(status=ConfirmationStatus.SUPERSEDED, decided_at=now, reported=True)
-    )
-
+    supersede_open(session, household_id, now)
     address = get_account(session, household_id).address_label
     proposal = AgentConfirmation(
         household_id=household_id,
@@ -81,6 +76,44 @@ async def propose(
     session.add(proposal)
     session.flush()
     return proposal
+
+
+def supersede_open(session, household_id, now):
+    # One open proposal per household: the newest replaces the others (the agent knows)
+    session.execute(
+        update(AgentConfirmation)
+        .where(
+            AgentConfirmation.household_id == household_id,
+            AgentConfirmation.status == ConfirmationStatus.PENDING,
+        )
+        .values(status=ConfirmationStatus.SUPERSEDED, decided_at=now, reported=True)
+    )
+
+
+async def propose_zepto(session, gateway, household_id, conversation_id, order_id, payment, now):
+    # Zepto: cash on delivery, the household's choice from zepto_payment_options. Zepto's
+    # preview goes into the summary. Returns {"proposal", "drop_zone_slots"}: with slots,
+    # there is no proposal until the household picked where to drop the order.
+    if payment != zepto_checkout.COD:
+        raise ConflictError("Pantrio can order from Zepto with cash on delivery only, for now")
+    order = await zepto_checkout.prepare(session, gateway, household_id, order_id, now)
+    if order.drop_zone_slots:
+        return {"proposal": None, "drop_zone_slots": order.drop_zone_slots}
+
+    supersede_open(session, household_id, now)
+    address = zepto_accounts.get_account(session, household_id).address_label
+    proposal = AgentConfirmation(
+        household_id=household_id,
+        conversation_id=conversation_id,
+        zepto_order_id=order.id,
+        payment_choice=zepto_checkout.COD,
+        summary=zepto_checkout.summary_text(order, address),
+        status=ConfirmationStatus.PENDING,
+        created_at=now,
+    )
+    session.add(proposal)
+    session.flush()
+    return {"proposal": proposal, "drop_zone_slots": None}
 
 
 # --------------------------------------------------
@@ -100,15 +133,30 @@ def pending(session, conversation_id):
     return list(
         session.scalars(
             select(AgentConfirmation)
-            .join(SwiggyCheckout, SwiggyCheckout.id == AgentConfirmation.checkout_id)
+            .outerjoin(SwiggyCheckout, SwiggyCheckout.id == AgentConfirmation.checkout_id)
+            .outerjoin(ZeptoOrder, ZeptoOrder.id == AgentConfirmation.zepto_order_id)
             .where(
                 AgentConfirmation.conversation_id == conversation_id,
                 AgentConfirmation.status == ConfirmationStatus.PENDING,
-                SwiggyCheckout.status == CheckoutStatus.REVIEWED,
+                or_(
+                    SwiggyCheckout.status == CheckoutStatus.REVIEWED,
+                    ZeptoOrder.status == CheckoutStatus.REVIEWED,
+                ),
             )
             .order_by(AgentConfirmation.id)
         )
     )
+
+
+def store_of(proposal):
+    return proposal.store
+
+
+def order_of(session, proposal):
+    # The Swiggy checkout or Zepto order the proposal is for
+    if proposal.zepto_order_id is not None:
+        return session.get(ZeptoOrder, proposal.zepto_order_id)
+    return get_checkout(session, proposal.checkout_id)
 
 
 # --------------------------------------------------
@@ -134,22 +182,40 @@ def decide(session, proposal, status, now):
         raise ConflictError(f"This order proposal is already {proposal.status}")
 
 
-async def confirm(session, gateway, household_id, confirmation_id, now):
-    # The household's tap on Confirm: place the order through the guarded checkout.
-    # Returns (proposal, outcome) where outcome is the checkout's {"checkout", "message"}.
+async def confirm(session, gateways, household_id, confirmation_id, now):
+    # The household's tap on Confirm: place the order through the store's guarded checkout.
+    # gateways: {"swiggy", "zepto"}. Returns (proposal, outcome) where outcome is
+    # {"checkout": the Swiggy checkout or Zepto order, "message"}.
     proposal = get_confirmation(session, household_id, confirmation_id)
+    store = store_of(proposal)
+    # Switched to another store since: nothing goes to this one, and the proposal stays
+    # open in case they switch back
+    require_store(session, household_id, store)
+    # The preview shows the phone number the order is for; with none saved, nothing is
+    # decided and the proposal stays open
+    require_phone(session, household_id)
     decide(session, proposal, ConfirmationStatus.CONFIRMED, now)
 
     try:
-        outcome = await checkout_service.place_order(
-            session,
-            gateway,
-            household_id,
-            proposal.checkout_id,
-            payment_choice=proposal.payment_choice,
-            confirmed=True,
-            now=now,
-        )
+        if store == "zepto":
+            outcome = await zepto_checkout.place_order(
+                session,
+                gateways["zepto"],
+                household_id,
+                proposal.zepto_order_id,
+                confirmed=True,
+                now=now,
+            )
+        else:
+            outcome = await checkout_service.place_order(
+                session,
+                gateways["swiggy"],
+                household_id,
+                proposal.checkout_id,
+                payment_choice=proposal.payment_choice,
+                confirmed=True,
+                now=now,
+            )
     except BaseException as exc:
         after_failure(session, proposal, exc)
         raise
@@ -162,11 +228,14 @@ async def confirm(session, gateway, household_id, confirmation_id, now):
 
 def after_failure(session, proposal, exc):
     session.rollback()
-    checkout = get_checkout(session, proposal.checkout_id)
+    checkout = order_of(session, proposal)
 
     if checkout.status not in NOTHING_SENT:
         # The order may have gone out: the proposal stays confirmed, never offered again
-        message = checkout.message or checkout_service.UNCLEAR_MESSAGE
+        unclear = zepto_checkout.UNCLEAR_MESSAGE
+        if store_of(proposal) == "swiggy":
+            unclear = checkout_service.UNCLEAR_MESSAGE
+        message = checkout.message or unclear
         proposal.outcome = message[:OUTCOME_LENGTH]
     elif isinstance(exc, ValueError):
         # Refused before sending (cart changed, payment no longer offered): this proposal
@@ -174,7 +243,7 @@ def after_failure(session, proposal, exc):
         proposal.status = ConfirmationStatus.SUPERSEDED
         proposal.outcome = str(exc)[:OUTCOME_LENGTH]
     else:
-        # Swiggy could not be reached before anything was sent: the household can tap again
+        # The store could not be reached before anything was sent: they can tap again
         proposal.status = ConfirmationStatus.PENDING
         proposal.decided_at = None
     session.commit()
@@ -205,7 +274,12 @@ def news_for_agent(session, conversation_id):
 
     notes = []
     for proposal in decided:
-        checkout = get_checkout(session, proposal.checkout_id)
+        checkout = order_of(session, proposal)
+        store = store_of(proposal)
+        if store == "zepto":
+            which = f"Zepto order {checkout.id}"
+        else:
+            which = f"checkout {checkout.id}"
         if proposal.status == ConfirmationStatus.DECLINED:
             notes.append(
                 f"The household declined order proposal {proposal.id}. Nothing was ordered."
@@ -213,8 +287,8 @@ def news_for_agent(session, conversation_id):
         elif proposal.status == ConfirmationStatus.CONFIRMED:
             notes.append(
                 f"The household confirmed order proposal {proposal.id} "
-                f"(checkout {checkout.id}). Order status: {checkout.status}. "
-                f"Swiggy said: {proposal.outcome or 'nothing'}"
+                f"({which}). Order status: {checkout.status}. "
+                f"{STORES[store]} said: {proposal.outcome or 'nothing'}"
             )
         else:
             notes.append(

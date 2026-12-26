@@ -29,19 +29,24 @@ export default function Dock({
   const cartTotal = list?.source === "cart" ? list.total_paise : null;
 
   return (
-    <footer className="relative shrink-0 border-t border-line bg-card/70 backdrop-blur">
+    <footer className="relative shrink-0 border-t border-line bg-card/75 backdrop-blur-xl">
       <Waveform analyser={analyser} moving={waveMoving} />
-      <div className="relative mx-auto grid h-24 max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 lg:px-8">
+      <div className="relative mx-auto grid h-24 max-w-7xl grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 sm:h-28 lg:px-8">
         <div className="min-w-0">
           {list && count === 0 && (
-            <p className="truncate text-xs text-hint">Spent this week {rupees(list.this_week_paise)}</p>
+            <>
+              <p className="truncate text-xs text-hint sm:text-sm">Spent this week</p>
+              <p className="money truncate font-display text-lg font-medium sm:text-xl">{rupees(list.this_week_paise)}</p>
+            </>
           )}
           {list && count > 0 && (
             <>
-              <p className="truncate text-lg font-semibold tabular-nums">
+              <p className="money truncate font-display text-xl font-medium sm:text-2xl">
                 {cartTotal !== null ? rupees(cartTotal) : `${count} ${count === 1 ? "item" : "items"}`}
+                {cartTotal !== null && list.fees_extra && <span className="text-sm text-hint"> + fees</span>}
+                {cartTotal === null && <span className="hidden sm:inline"> on your list</span>}
               </p>
-              <p className="truncate text-xs text-hint">
+              <p className="money truncate text-xs text-hint sm:text-sm">
                 <span className="hidden sm:inline">Spent this week {rupees(list.this_week_paise)} · </span>
                 {againstLastWeek(list.this_week_paise, list.last_week_paise)}
               </p>
@@ -56,7 +61,7 @@ export default function Dock({
             <button
               type="button"
               onClick={onReview}
-              className="rounded-full bg-accent px-5 py-3 font-semibold text-on-accent shadow-sm"
+              className="h-12 rounded-full bg-accent px-6 font-semibold text-on-accent shadow-lift-high transition hover:brightness-110 active:scale-95"
             >
               {next === "review" ? "Review order" : "Finish payment"}
             </button>
@@ -66,7 +71,7 @@ export default function Dock({
               onClick={onOrder}
               aria-label="Order this list"
               disabled={count === 0 || mic !== "idle"}
-              className="rounded-full bg-ink px-5 py-3 font-semibold text-card shadow-sm disabled:opacity-40"
+              className="h-12 rounded-full bg-ink px-6 font-semibold text-card shadow-lift-high transition hover:opacity-90 active:scale-95 disabled:opacity-40"
             >
               <span className="sm:hidden" aria-hidden="true">Order</span>
               <span className="hidden sm:inline" aria-hidden="true">Order this list</span>

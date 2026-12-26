@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from home_butler.core.errors import ConflictError, NotFoundError
+from home_butler.core.text import name_key
 from home_butler.db.models import Purchase, PurchaseLine, StockEvent, StockEventKind
 from home_butler.households.service import get_household
 from home_butler.pantry.items import get_household_item, in_item_unit
@@ -13,7 +14,7 @@ FEES_AND_DISCOUNTS = "Fees and discounts"
 
 
 # --------------------------------------------------
-# 1. RECORD A PURCHASE (SWIGGY ORDER OR SHOP BILL)
+# 1. RECORD A PURCHASE (STORE ORDER OR SHOP BILL)
 # --------------------------------------------------
 
 
@@ -101,6 +102,44 @@ def record_purchase(
     session.add(purchase)
     session.flush()
     return purchase
+
+
+def restock_past_lines(session, household_id, source, key, item, pack_amount):
+    # A store product just linked to an item: its lines from that store's past orders (by
+    # the product's name key, with a pack count) now count for the item and restock it,
+    # so usage learns from them. Returns how many lines.
+    lines = session.scalars(
+        select(PurchaseLine)
+        .join(Purchase)
+        .where(
+            Purchase.household_id == household_id,
+            Purchase.source == source,
+            PurchaseLine.item_id.is_(None),
+            PurchaseLine.packs.is_not(None),
+        )
+    )
+
+    count = 0
+    for line in lines:
+        if name_key(line.description) != key or line.packs is None:
+            continue
+        amount = line.packs * pack_amount
+        line.item_id = item.id
+        line.category = line.category or item.category
+        line.amount = amount
+        line.stock_events.append(
+            StockEvent(
+                item=item,
+                kind=StockEventKind.RESTOCK,
+                day=line.purchase.bought_on,
+                amount=amount,
+                source=source.value,
+            )
+        )
+        count += 1
+
+    session.flush()
+    return count
 
 
 # --------------------------------------------------

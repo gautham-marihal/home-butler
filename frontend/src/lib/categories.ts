@@ -1,5 +1,5 @@
-// A picture for each item card. Swiggy's search gives no product photos, so the card
-// shows an icon for what the item is: its name first, then its category.
+// A picture for an item card with no product photo (a planned item, or a photo that
+// did not load): an icon for what the item is, from its name first, then its category.
 
 const ICONS: [string[], string][] = [
   [["milk", "curd", "dahi", "paneer", "cheese", "butter", "dairy", "yogurt"], "🥛"],

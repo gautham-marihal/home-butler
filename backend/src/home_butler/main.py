@@ -8,7 +8,9 @@ app = create_app(with_bot=True)
 
 
 def run():
-    uvicorn.run("home_butler.main:app", host="127.0.0.1", port=8000, reload=False)
+    # No uvicorn access log: it prints whole URLs, and a store's login callback carries a
+    # one-time code and state in its query. Requests are logged by path in api/app.py.
+    uvicorn.run("home_butler.main:app", host="127.0.0.1", port=8000, reload=False, access_log=False)
 
 
 if __name__ == "__main__":

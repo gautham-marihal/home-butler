@@ -36,7 +36,7 @@ async def test_one_turn_at_a_time(session_factory):
 
     model = WaitingModel([say("First answer.")])
     locks = {}
-    gateway = fake_swiggy()["gateway"]
+    gateways = {"swiggy": fake_swiggy()["gateway"], "zepto": None}
     replies = []
 
     async def turn(text):
@@ -44,7 +44,7 @@ async def test_one_turn_at_a_time(session_factory):
             result = await run_turn(
                 session,
                 model,
-                gateway,
+                gateways,
                 locks,
                 household_id=hid,
                 text=text,

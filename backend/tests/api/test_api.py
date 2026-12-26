@@ -27,6 +27,29 @@ def test_health_and_request_id(client):
     assert client.get("/health").headers["X-Request-ID"]
 
 
+def test_unsafe_request_ids_are_not_kept(client):
+    # The id goes into the logs, so only short plain ones are kept
+    for given in ("a" * 65, "<script>", "a b"):
+        kept = client.get("/health", headers={"X-Request-ID": given}).headers["X-Request-ID"]
+        assert kept != given and len(kept) == 12
+
+
+def test_security_headers(client):
+    headers = client.get("/health").headers
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Referrer-Policy"] == "no-referrer"
+    assert "microphone=(self)" in headers["Permissions-Policy"]
+    policy = headers["Content-Security-Policy"]
+    assert "script-src 'self' https://telegram.org" in policy
+    assert "frame-ancestors 'self' https://web.telegram.org" in policy
+    assert "Cache-Control" not in headers
+
+    # Household data is never cached; the admin docs keep loading from their CDN
+    assert client.get("/web/me").headers["Cache-Control"] == "no-store"
+    docs = client.get("/docs")
+    assert docs.status_code == 200 and "Content-Security-Policy" not in docs.headers
+
+
 # --------------------------------------------------
 # 1. HOUSEHOLDS
 # --------------------------------------------------
@@ -276,3 +299,13 @@ def test_purchase_restocks_and_shows_in_spending(client):
     assert len(client.get(f"/api/households/{hid}/purchases").json()) == 1
     assert client.delete(f"/api/purchases/{purchase['id']}").status_code == 204
     assert client.get(f"/api/items/{atta['id']}/stock-events").json() == []
+
+
+def test_household_phone_is_cleaned(client):
+    hid = make_home(client, 1)
+    saved = client.patch(f"/api/households/{hid}", json={"phone": "+91 90000 00001"})
+    assert saved.json()["phone"] == "9000000001"  # a test number, kept as 10 digits
+    wrong = client.patch(f"/api/households/{hid}", json={"phone": "12345"})
+    assert wrong.status_code == 422
+    cleared = client.patch(f"/api/households/{hid}", json={"phone": None})
+    assert cleared.json()["phone"] is None
