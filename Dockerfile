@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # The web page (React): built here, only its static files go into the final image.
-FROM node:24-slim AS web
+FROM node:26-slim AS web
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
